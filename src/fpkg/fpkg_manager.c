@@ -444,8 +444,12 @@ static int restore_resume_contexts(struct power_monitor_state *monitor)
         return -1;
     }
     monitor->early_resume_armed = 0;
-    klog_printf("kstuff-ng: fpkg-resume: original callback contexts restored mounts=%u\n",
-               monitor->resume_mount_count);
+    unsigned pending_workers = 0;
+    for(unsigned i = 0; i < monitor->resume_mount_count; ++i)
+        if(monitor->resume_mounts[i].worker_context)
+            ++pending_workers;
+    klog_printf("kstuff-ng: fpkg-resume: original callback contexts restored mounts=%u workers=%u\n",
+               monitor->resume_mount_count, pending_workers);
     return 0;
 }
 
@@ -459,6 +463,7 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
     if(!profile || resolve_fpkg_kekcall_target() ||
        query_plaintext_fpkg_count(&count) || count != monitor->resume_mount_count)
         return -1;
+    unsigned resumed_workers = 0;
     for(unsigned i = 0; i < monitor->resume_mount_count; ++i)
     {
         struct fpkg_resume_mount *mount = &monitor->resume_mounts[i];
@@ -478,9 +483,10 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
            pending || (suspended & 1))
             return -1;
         mount->worker_context = 0;
+        ++resumed_workers;
     }
-    klog_printf("kstuff-ng: fpkg-resume: original FPKG I/O workers ready mounts=%u\n",
-               monitor->resume_mount_count);
+    klog_printf("kstuff-ng: fpkg-resume: original FPKG I/O workers ready mounts=%u workers=%u\n",
+               monitor->resume_mount_count, resumed_workers);
     clear_resume_shadow_state(monitor);
     return 0;
 }
@@ -946,15 +952,20 @@ static int fpkg_manager_resume(struct power_monitor_state *monitor)
 {
     /* The A53 page-table race (a53_transport_alias_race_1423) deadlocks
      * in-kernel the first time it is re-driven after a wake from rest (seen
-     * on 14.42: the third race, the R-X exec alias, launches and never
+     * on 14.42/14.40: the third race, the R-X exec alias, launches and never
      * returns, hanging the console). A clean rejected PREPARE already lets us
-     * reuse the resident patch; extend that to the common no-mount resume.
-     * With no retained FPKG mounts there is no per-mount key/worker state to
-     * rebuild, and the static kernel patch survives suspend-to-RAM, so
-     * reusing it is both correct and avoids the hang. If the patch were in
-     * fact gone, FPKG support is simply off until the next cold boot, which
-     * is strictly better than an unrecoverable wake hang. */
-    int reuse = !monitor->early_resume_failed && !monitor->resume_mount_count &&
+     * reuse the resident patch; the static kernel patch survives
+     * suspend-to-RAM, so reusing it instead of re-driving the race is
+     * correct whether or not a mount was retained: by the time we get here
+     * with a retained mount, restore_resume_contexts() has already used
+     * kernel_copyin/kernel_copyout to move its shadow callback contexts back
+     * in, which only works if the resident patch's kernel R/W dispatcher is
+     * already alive, i.e. survived the sleep. Per-mount worker state is
+     * rebuilt afterwards by resume_original_fpkg_workers(), which also only
+     * needs that same dispatcher, not a freshly re-driven race. If the patch
+     * were in fact gone, FPKG support is simply off until the next cold
+     * boot, which is strictly better than an unrecoverable wake hang. */
+    int reuse = !monitor->early_resume_failed &&
                 (monitor->patch_reuse == FPKG_PATCH_REUSE_REJECTED ||
                  (g_patch_resident && !g_fpkg_reboot_required));
     int reuse_rejected = monitor->patch_reuse == FPKG_PATCH_REUSE_REJECTED;
@@ -962,9 +973,9 @@ static int fpkg_manager_resume(struct power_monitor_state *monitor)
     klog_printf("kstuff-ng: fpkg-resume: %s\n",
                 reuse ? (reuse_rejected
                          ? "preparation rejected; reusing verified FPKG patch"
-                         : "no retained mounts; reusing resident FPKG patch")
+                         : "reusing resident FPKG patch")
                       : "manager: validation begin");
-    if(!reuse && monitor->resume_requested == FPKG_RESUME_REQUEST &&
+    if(monitor->resume_requested == FPKG_RESUME_REQUEST &&
        (kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
     {
         if(wait_for_appswap_a53mm_idle(monitor->event_flag))
