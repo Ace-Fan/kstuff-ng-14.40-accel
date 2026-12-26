@@ -5,17 +5,20 @@ Faster FPKG install on PS5 firmware **14.40** — a timing/round-trip optimizati
 
 On 14.40 the ELF-load to `FPKG patch installed successfully` popup originally takes
 **~28–29 s** (measured from `core_main entry` in `/data/kstuff_p3.log`). This repo brings
-it down to **~9.7 s (stable)** or **~8.7 s (turbo)** with all runtime features
+it down to **~9.8 s (stable)** or **~8.7 s (turbo)** with all runtime features
 (shellcore patches, FPKG P2, FSELF P3, power hooks, crypt hooks) unchanged from upstream.
+Both builds also serialize pldmgr autoload via elfldr-hold so other payloads can no longer
+crash during the arming window, with **no `!delay` item needed** in `autoload.txt`.
 
 ## Variants
 
 | Variant | Binary | SHA-256 | entry → popup | install `total_ms` | Notes |
 |---|---|---|---|---|---|
-| **Stable** (T27) | `dist/kstuff-ng-14.40-stable-T27.elf` | `775c2bb349473f5cbc3c5324bbd3ca4e75dafc1550d8cf9744db0bb304962e0c` | **~9.66 s** | 6493 ms | Full readback verification of all four raced PTEs/descriptors + up to 3 retries. A missed race is retried or reported, never silent. |
-| **Turbo** (T28) | `dist/kstuff-ng-14.40-turbo-T28.elf` | `a21cdd3da023b448a0ed4e15fce6bca03b8d4e55f4ceb2078aadd2d315539ffa` | **~8.67 s** | 5540 ms | Skips the ~1.14 s merged readback, trusts worker reply (`nonce/marker/status/verified/publications`). If a race ever misses, the load may hang/crash; reboot and use the stable build. |
+| **Stable** (T31, recommended) | `dist/kstuff-ng-14.40-stable-T31.elf` | `bb1d9e96d7b59ed386bfe0433c9a096c7779bae5ca48f7e57dcf3dcf50153a1e` | **~9.83 s** | 6676 ms | Full readback verification of all four raced PTEs/descriptors + up to 3 retries, plus elfldr-hold (event-driven, `EXTRA=0`). A missed race is retried or reported, never silent. |
+| **Turbo** (T32) | `dist/kstuff-ng-14.40-turbo-T32.elf` | `702c5899d937b6cd8dcf0f61601cfc2d47c4cbf334d2c66938682d8466238b64` | **~8.7 s** | ~5525 ms | Skips the ~1.14 s merged readback, trusts worker reply (`nonce/marker/status/verified/publications`), plus elfldr-hold. If a race ever misses, the load may hang/crash; reboot and use the stable build. |
 
-Both variants are built from this tree: `KSTUFF_SKIP_RACE_VERIFY=0` → stable, `=1` → turbo.
+Both variants are built from this tree: `KSTUFF_SKIP_RACE_VERIFY=0` → stable, `=1` → turbo,
+with `KSTUFF_ELFLDR_HOLD=1 KSTUFF_ELFLDR_HOLD_EXTRA_MS=0`.
 
 ## Measured timeline (T27, cold boot)
 
@@ -58,6 +61,24 @@ Turbo removes the merged readback: `41.65 → 50.32 s` = **8.67 s**.
 7. **`Makefile`** — new build knobs: `ALIAS_RACE_GRACE_MS`, `ALIAS_RACE_COPY_SIZE`,
    `KSTUFF_SKIP_RACE_VERIFY`.
 
+## elfldr-hold: why autoload used to crash (and the fix)
+
+pldmgr's autoload launches the next payload only 500 ms after each one. On 14.40 kstuff's
+ELF-to-popup window is ~9.7 s (vs <1 s on <=13.60 where far-write still exists), and its
+first ~3.1 s modify sysentvec, ShellCore, ShellUI, `app.db` and the SblPfs/auth hooks.
+Starting `ps5-web-file-manager` or `ps5upload` in that window (helper ELF via 9021,
+AppInstUtil/app.db writes, ShellUI attach) panics the console, and it happens with every
+kstuff build — the trigger is overlap, not the payload binaries.
+
+elfldr's 9021 listener serves **one connection at a time**. The hold build connects to
+`127.0.0.1:9021` right after `args ok` and sends nothing, occupying elfldr's `recv`.
+pldmgr's subsequent payloads queue in the listen backlog. Once
+`core_main` → `patch_app_db` → `start_shellui_patch_thread` → `fpkg_manager_start_power_monitor`
+have all returned (~3.13 s measured), kstuff closes the socket (event-driven, `EXTRA=0`),
+and elfldr drains the queue in order. `autoload.txt` stays a plain 5-line list with no
+`!delay` item. Verified on a cold boot: release at 3.136 s, all 5 payloads `sssss`,
+popup at 9.828 s, 0 race retries.
+
 ## Building
 
 Requires the [ps5-payload-sdk](https://github.com/ps5-payload-dev/ps5-payload-sdk)
@@ -65,10 +86,12 @@ Requires the [ps5-payload-sdk](https://github.com/ps5-payload-dev/ps5-payload-sd
 `module/` submodules (`git submodule update --init`).
 
 ```sh
-# Stable (~9.66 s)
-make -j8 ALIAS_RACE_GRACE_MS=10 ALIAS_RACE_COPY_SIZE=0x2000 KSTUFF_SKIP_RACE_VERIFY=0
-# Turbo (~8.67 s)
-make -j8 ALIAS_RACE_GRACE_MS=10 ALIAS_RACE_COPY_SIZE=0x2000 KSTUFF_SKIP_RACE_VERIFY=1
+# Stable (~9.83 s, autoload-safe)
+make -j8 ALIAS_RACE_GRACE_MS=10 ALIAS_RACE_COPY_SIZE=0x2000 KSTUFF_SKIP_RACE_VERIFY=0 \
+  KSTUFF_ELFLDR_HOLD=1 KSTUFF_ELFLDR_HOLD_EXTRA_MS=0
+# Turbo (~8.7 s, autoload-safe)
+make -j8 ALIAS_RACE_GRACE_MS=10 ALIAS_RACE_COPY_SIZE=0x2000 KSTUFF_SKIP_RACE_VERIFY=1 \
+  KSTUFF_ELFLDR_HOLD=1 KSTUFF_ELFLDR_HOLD_EXTRA_MS=0
 ```
 
 The resulting `kstuff.elf` should hash to the values in the table above
@@ -84,12 +107,16 @@ after the ELF starts instead of ~28–29 s.
 
 ## Notes / risk
 
-- The optimized build has been cold-boot-verified across many iterations (T12 → T28);
+- The optimized build has been cold-boot-verified across many iterations (T12 → T31);
   the race always succeeded on the first attempt (`events=1`, 0 retries), so
   `worker verified=74 publications=4`.
 - Stable keeps full verification: a failed race retries, then returns
   `FPKG_PATCH_REBOOT_REQUIRED` (no crash, no bad mapping persists).
 - Turbo removes that check for 1.14 s. Prefer stable for daily use; comments/PRs welcome.
+- elfldr-hold: verified that elfldr's 9021 is single-threaded (pending connections wait in
+  backlog). If your loader handles connections concurrently, hold has no effect and you
+  are back to the plain concurrent behavior. Upload slot is derived from the filename
+  prefix in pldmgr (`local/kstuff-ng` for `kstuff-ng-*.elf`).
 
 ## Credits & license
 

@@ -3,6 +3,11 @@
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <errno.h>
+#include <time.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <ps5/payload.h>
 #include <ps5/klog.h>
 
@@ -288,6 +293,69 @@ int patch_app_db(void);
 
 int sceKernelSetProcessName(const char *name);
 
+#ifndef KSTUFF_ELFLDR_HOLD
+#define KSTUFF_ELFLDR_HOLD 1
+#endif
+#ifndef KSTUFF_ELFLDR_HOLD_EXTRA_MS
+#define KSTUFF_ELFLDR_HOLD_EXTRA_MS 500
+#endif
+
+#if KSTUFF_ELFLDR_HOLD
+/* pldmgr autoload launches the next payload 500 ms after each one, while elfldr's listener on 9021
+ * serves a single connection at a time. Holding an empty connection open leaves every queued
+ * payload in the listen backlog until the ShellCore/ShellUI/app.db arming window has passed;
+ * closing the socket lets elfldr drain the backlog in order, so autoload needs no !delay item. */
+static int s_elfldr_hold_fd = -1;
+static uint64_t s_elfldr_hold_t0_ms;
+
+static uint64_t elfldr_hold_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+static void elfldr_hold_begin(void)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if(fd < 0)
+    {
+        klog_printf("kstuff-ng: DIAG elfldr hold socket failed errno=%d\n", errno);
+        return;
+    }
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(9021);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if(connect(fd, (const struct sockaddr*)&sa, sizeof(sa)) != 0)
+    {
+        klog_printf("kstuff-ng: DIAG elfldr hold connect failed errno=%d\n", errno);
+        close(fd);
+        return;
+    }
+    s_elfldr_hold_fd = fd;
+    s_elfldr_hold_t0_ms = elfldr_hold_now_ms();
+    klog_printf("kstuff-ng: DIAG elfldr hold connected fd=%d\n", fd);
+}
+
+static void elfldr_hold_release(int extra_ms)
+{
+    int fd = s_elfldr_hold_fd;
+    if(fd < 0)
+        return;
+    s_elfldr_hold_fd = -1;
+    if(extra_ms > 0)
+        usleep((useconds_t)extra_ms * 1000);
+    close(fd);
+    klog_printf("kstuff-ng: DIAG elfldr hold released after %lums (+%dms)\n",
+                (unsigned long)(elfldr_hold_now_ms() - s_elfldr_hold_t0_ms), extra_ms);
+}
+#else
+static void elfldr_hold_begin(void) {}
+static void elfldr_hold_release(int extra_ms) { (void)extra_ms; }
+#endif
+
 int main(void)
 {
     sceKernelSetProcessName("kstuff.elf");
@@ -299,6 +367,7 @@ int main(void)
     }
     klog_printf("kstuff-ng: args ok rwpair=%d/%d kpipe=%p\n",
                 args->rwpair[0], args->rwpair[1], (void*)args->kpipe_addr);
+    elfldr_hold_begin();
 
     struct r0gdb_bootstrap bootstrap;
     bootstrap.magic = R0GDB_BOOTSTRAP_MAGIC;
@@ -313,7 +382,10 @@ int main(void)
         int fpkg_resume_gate_rv = fpkg_manager_prepare_resume_gate();
         klog_printf("kstuff-ng: fpkg_manager_prepare_resume_gate -> %d\n", fpkg_resume_gate_rv);
         if(fpkg_resume_gate_rv)
+        {
+            elfldr_hold_release(0);
             return 1;
+        }
     }
     else
         klog_printf("kstuff-ng: FPKG/resume disabled for this firmware/build\n");
@@ -325,11 +397,15 @@ int main(void)
                        args->kdata_base_addr);
     klog_printf("kstuff-ng: core_main returned %d\n", rv);
     if(rv != 0)
+    {
+        elfldr_hold_release(0);
         return rv;
+    }
 
     if(args->payloadout && *args->payloadout != 0)
     {
         klog_printf("kstuff-ng: core/hook initialization failed; power monitor not started\n");
+        elfldr_hold_release(0);
         return 1;
     }
 
@@ -353,6 +429,9 @@ int main(void)
         fpkg_monitor_rv = fpkg_manager_start_power_monitor();
         klog_printf("kstuff-ng: fpkg_manager_start_power_monitor -> %d\n", fpkg_monitor_rv);
     }
+
+    /* Arming is over (sysentvec, ShellCore, app.db, ShellUI watcher, FPKG monitor running); let queued payloads in. */
+    elfldr_hold_release(KSTUFF_ELFLDR_HOLD_EXTRA_MS);
 
     if(fpkg_monitor_rv)
     {
