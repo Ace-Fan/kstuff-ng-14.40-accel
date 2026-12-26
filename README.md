@@ -1,7 +1,7 @@
 # kstuff-ng-14.40-accel
 
 Faster FPKG install on PS5 firmware **14.40** — a timing/round-trip optimization of
-[Fenix46/kstuff-ng-14.xx](https://github.com/Fenix46/kstuff-ng-14.xx) `v0.1.4`.
+[Fenix46/kstuff-ng-14.xx](https://github.com/Fenix46/kstuff-ng-14.xx) `v0.1.5`.
 
 On 14.40 the ELF-load to `FPKG patch installed successfully` popup originally takes
 **~28–29 s** (measured from `core_main entry` in `/data/kstuff_p3.log`). This repo brings
@@ -14,13 +14,13 @@ crash during the arming window, with **no `!delay` item needed** in `autoload.tx
 
 | Variant | Binary | SHA-256 | entry → popup | install `total_ms` | Notes |
 |---|---|---|---|---|---|
-| **Stable** (T31, recommended) | `dist/kstuff-ng-14.40-stable-T31.elf` | `bb1d9e96d7b59ed386bfe0433c9a096c7779bae5ca48f7e57dcf3dcf50153a1e` | **~9.83 s** | 6676 ms | Full readback verification of all four raced PTEs/descriptors + up to 3 retries, plus elfldr-hold (event-driven, `EXTRA=0`). A missed race is retried or reported, never silent. |
-| **Turbo** (T32) | `dist/kstuff-ng-14.40-turbo-T32.elf` | `702c5899d937b6cd8dcf0f61601cfc2d47c4cbf334d2c66938682d8466238b64` | **~8.7 s** | ~5525 ms | Skips the ~1.14 s merged readback, trusts worker reply (`nonce/marker/status/verified/publications`), plus elfldr-hold. If a race ever misses, the load may hang/crash; reboot and use the stable build. |
+| **Stable** (T33, recommended) | `dist/kstuff-ng-14.40-stable-T33.elf` | `1d8157d6a0a455903f8244de9b7e90f5fa01b7985b5a591a5470caf0dfaee84c` | **~9.83 s** | 6676 ms | Full readback verification of all four raced PTEs/descriptors + up to 3 retries, plus elfldr-hold (event-driven, `EXTRA=0`). Rebuilt on upstream v0.1.5. A missed race is retried or reported, never silent. |
+| **Turbo** (T34) | `dist/kstuff-ng-14.40-turbo-T34.elf` | `d895a69540e2cd4de16a3fee43c3ca053d58520dda175af5c0fc48b424100253` | **~8.7 s** | ~5525 ms | Skips the ~1.14 s merged readback, trusts worker reply (`nonce/marker/status/verified/publications`), plus elfldr-hold. Rebuilt on upstream v0.1.5. If a race ever misses, the load may hang/crash; reboot and use the stable build. |
 
 Both variants are built from this tree: `KSTUFF_SKIP_RACE_VERIFY=0` → stable, `=1` → turbo,
 with `KSTUFF_ELFLDR_HOLD=1 KSTUFF_ELFLDR_HOLD_EXTRA_MS=0`.
 
-## Measured timeline (T27, cold boot)
+## Measured timeline (T31/T33, same code path, cold boot)
 
 ```
 core_main entry                 32.462 s
@@ -35,7 +35,11 @@ FPKG patch installed            42.121 s   → 9.66 s from entry
 
 Turbo removes the merged readback: `41.65 → 50.32 s` = **8.67 s**.
 
-## What changed vs upstream v0.1.4
+## Upstream v0.1.5 sync
+
+Includes all upstream v0.1.5 fixes (rest-mode resume worker across firmwares via `cleanup_kthread_resume_delta`, reusable native/resident patch on no-mount resume, legacy PS4 FPKG fake-key handle generations, uelf resume/shared-area tweaks) with the accel deltas re-applied on top.
+
+## What changed vs upstream v0.1.4/v0.1.5
 
 1. **`src/core/core_main.c`** — lowered only the pacing delays proven safe on 14.40:
    `H3→H8` and `H9→H16` 120/150 ms → 10 ms, `H2loop` 20 ms → 2 ms, shellcore `S1..S6`
@@ -123,3 +127,5 @@ after the ELF starts instead of ~28–29 s.
 Based on [Fenix46/kstuff-ng-14.xx](https://github.com/Fenix46/kstuff-ng-14.xx)
 (v0.1.4, GPL-3.0). Upstream README is kept at `README.upstream.md`.
 This repository is distributed under the same GPL-3.0 license (`LICENSE`).
+
+Upstream v0.1.5 credits: Pyro1992, Zha0yuE (PR #28), xEsurient (PR #31); see `README.upstream.md`.

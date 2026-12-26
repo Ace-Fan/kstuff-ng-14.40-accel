@@ -14,6 +14,25 @@ static uint64_t relocated_worker(const struct fpkg_firmware_profile *profile)
          + (profile->worker - profile->mailbox);
 }
 
+/* ppfs_cleanup_kthread_resume, immediately after the ppfs_update helper
+ * (found on 14.42 at mailbox-relative 0xffffffff80581af0, delta +0x470).
+ * Synthetic-plaintext mounts have no SBL key pair, so they must NOT enter the
+ * native ppfs_update_cmac_and_sbl_handle path (does not return for them);
+ * this native cleanup entry actually wakes the parked ScePprPfsResumeWorker
+ * kthread. Present with the same prologue and the same +0x188/+0x1a0/+0x198
+ * offsets on every supported firmware's kernel ELF (14.20 excepted: it
+ * reuses 14.22's delta, unverified on that kernel), so every profile carries
+ * its own delta from mailbox instead of gating on 14.42 alone.
+ * Credit for locating the function on 14.42: Zha0yuE. */
+static uint64_t relocated_ppfs_cleanup_kthread_resume(
+    const struct fpkg_firmware_profile *profile)
+{
+    if(!profile->cleanup_kthread_resume_delta)
+        return 0;
+    return (uint64_t)(uintptr_t)sceSblServiceMailbox
+         + profile->cleanup_kthread_resume_delta;
+}
+
 /* The UELF runs at CPL3. Arrange for the intercepted getppid syscall to
  * enter the native kernel helper with its existing return address on the
  * kernel stack. The helper then returns through syscall_after normally. */
@@ -70,9 +89,33 @@ int try_schedule_fpkg_resume_worker(uint64_t *regs, const uint64_t *args,
         error = copy_u64_to_kernel(regs[RDI] + td_retval, 0);
         if(!error)
         {
-            regs[RDI] = context;
-            regs[RIP] = relocated_worker(profile);
-            return 1;
+            uint64_t resume_target =
+                relocated_ppfs_cleanup_kthread_resume(profile);
+            if(resume_target)
+            {
+                /* Synthetic-plaintext mounts use sentinel handles (0xfffffffd/
+                 * 0xfffffffc) never registered with SBE. Retire the deferred
+                 * request (clear pending) so the resumed kthread cannot replay
+                 * the unsupported native key-unregister path, then jump to the
+                 * native PPR cleanup-resume entry, which wakes the parked
+                 * worker instead of only clearing its suspend flag.
+                 * Credit: Zha0yuE. */
+                const uint8_t no_pending = 0;
+                error = copy_to_kernel(context + profile->pending_offset,
+                                       &no_pending, sizeof(no_pending));
+            }
+            else
+            {
+                /* No known cleanup-resume entry for this firmware: keep the
+                 * native worker path and leave the request pending. */
+                resume_target = relocated_worker(profile);
+            }
+            if(!error)
+            {
+                regs[RDI] = context;
+                regs[RIP] = resume_target;
+                return 1;
+            }
         }
     }
     regs[RAX] = error;
