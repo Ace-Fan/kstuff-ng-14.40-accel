@@ -45,8 +45,8 @@ body:
     id: kstuff_version
     attributes:
       label: ElKerninoStuff Version / Build & SHA-256
-      description: Release tag (e.g. v0.1.5) or commit SHA, the SHA-256 of `kstuff.elf` from `kstuff.elf.sha256`, and whether you used an official release or a custom build (list any changed Makefile options).
-      placeholder: "e.g. v0.1.5 (official release, SHA-256 0c6c39e5...)"
+      description: Release tag (e.g. v0.1.6) or commit SHA, the SHA-256 of `kstuff.elf` from `kstuff.elf.sha256`, and whether you used an official release or a custom build (list any changed Makefile options).
+      placeholder: "e.g. v0.1.6 (official release)"
     validations:
       required: true
 
@@ -64,7 +64,7 @@ body:
     attributes:
       label: Other Loaded Payloads / Plugins and Load Order
       description: List every other payload/plugin loaded and the exact order/timing (README recommended order is `ElKerninoStuff -> shadowmountplus -> nanodns -> ftpsrv`), or state "kstuff-ng only".
-      placeholder: "e.g. elfldr -> ElKerninoStuff v0.1.5 -> shadowmountplus -> nanodns -> ftpsrv (or kstuff-ng only)"
+      placeholder: "e.g. elfldr -> ElKerninoStuff v0.1.6 -> shadowmountplus -> nanodns -> ftpsrv (or kstuff-ng only)"
     validations:
       required: true
 
@@ -84,7 +84,7 @@ body:
     id: previous_version
     attributes:
       label: Previous Release Comparison
-      description: Did the same setup work on the previous release (e.g. v0.1.4)?
+      description: Did the same setup work on the previous release (e.g. v0.1.5)?
       options:
         - "Worked on previous release (regression)"
         - "Also fails on previous release"
