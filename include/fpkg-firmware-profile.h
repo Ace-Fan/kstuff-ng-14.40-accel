@@ -28,12 +28,13 @@ struct fpkg_firmware_profile {
     uint64_t phase3_callback, phase4_callback, worker, mailbox;
     uint32_t worker_offset, pending_offset;
     uint16_t pfs_xts_offset, pfs_cmac_offset;
-    /* ppfs_cleanup_kthread_resume, as a signed delta from mailbox. Verified
-     * present and byte-identical (same prologue, same +0x188/+0x1a0/+0x198
-     * offsets) in the kernel ELF of every profile below except 14.20, which
-     * reuses 14.22's delta unverified; PR #28 found it only on 14.42, but the
-     * native worker path it replaces does not return for synthetic-plaintext
-     * mounts on any firmware. */
+    /* ppfs_cleanup_kthread_resume, as a signed delta from sceSblServiceMailbox
+     * (profile->mailbox): cleanup_abs - mailbox_abs. For 14.40/14.42 that is
+     * 0xffffffff80581af0 - 0xffffffff807adec0 = -0x22c3d0 (i.e. worker+0x470).
+     * The original PR #28 constant was mailbox-relative; storing only +0x470
+     * here made the resume jump land at 0xffffffff807ae330 instead of the
+     * cleanup function, so every 14.40 rest-mode wake froze inside the call.
+     * Other firmwares below still carry unverified worker-relative values. */
     int32_t cleanup_kthread_resume_delta;
 };
 static const struct fpkg_firmware_profile fpkg_firmware_profiles[] = {
@@ -96,7 +97,7 @@ static const struct fpkg_firmware_profile fpkg_firmware_profiles[] = {
      UINT64_C(0xffffffff83bda878), UINT64_C(0xffffffff80467290),
      UINT64_C(0xffffffff80467298), UINT64_C(0xffffffff80581680),
      UINT64_C(0xffffffff807adec0), 0x198U, 0x1a0U,
-     0x474U, 0x478U, 0x470},
+     0x474U, 0x478U, -0x22c3d0},
     {0x1442U, 0x6a0a40U, 0x6a1432U, 0x6a1116U,
      0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
      FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
@@ -105,7 +106,7 @@ static const struct fpkg_firmware_profile fpkg_firmware_profiles[] = {
      UINT64_C(0xffffffff83bda878), UINT64_C(0xffffffff80467460),
      UINT64_C(0xffffffff80467468), UINT64_C(0xffffffff80581680),
      UINT64_C(0xffffffff807adec0), 0x198U, 0x1a0U,
-     0x474U, 0x478U, 0x470},
+     0x474U, 0x478U, -0x22c3d0},
 };
 static const struct fpkg_firmware_profile* fpkg_firmware_profile_for(uint32_t firmware)
 {

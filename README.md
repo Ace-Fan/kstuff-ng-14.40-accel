@@ -1,7 +1,8 @@
 # kstuff-ng-14.40-accel
 
 Faster FPKG install on PS5 firmware **14.40** — a timing/round-trip optimization of
-[Fenix46/kstuff-ng-14.xx](https://github.com/Fenix46/kstuff-ng-14.xx) `v0.1.5`.
+[Fenix46/kstuff-ng-14.xx](https://github.com/Fenix46/kstuff-ng-14.xx) `v0.1.5`, with a
+complete rest-mode wake fix for retained FPKG mounts.
 
 On 14.40 the ELF-load to `FPKG patch installed successfully` popup originally takes
 **~28–29 s** (measured from `core_main entry` in `/data/kstuff_p3.log`). This repo brings
@@ -10,17 +11,65 @@ it down to **~9.8 s (stable)** or **~8.7 s (turbo)** with all runtime features
 Both builds also serialize pldmgr autoload via elfldr-hold so other payloads can no longer
 crash during the arming window, with **no `!delay` item needed** in `autoload.txt`.
 
-## Variants
+## Variants (v0.1.7)
 
 | Variant | Binary | SHA-256 | entry → popup | install `total_ms` | Notes |
 |---|---|---|---|---|---|
-| **Stable** (T33, recommended) | `dist/kstuff-ng-14.40-stable-T33.elf` | `1d8157d6a0a455903f8244de9b7e90f5fa01b7985b5a591a5470caf0dfaee84c` | **~9.83 s** | 6676 ms | Full readback verification of all four raced PTEs/descriptors + up to 3 retries, plus elfldr-hold (event-driven, `EXTRA=0`). Rebuilt on upstream v0.1.5. A missed race is retried or reported, never silent. |
-| **Turbo** (T34) | `dist/kstuff-ng-14.40-turbo-T34.elf` | `d895a69540e2cd4de16a3fee43c3ca053d58520dda175af5c0fc48b424100253` | **~8.7 s** | ~5525 ms | Skips the ~1.14 s merged readback, trusts worker reply (`nonce/marker/status/verified/publications`), plus elfldr-hold. Rebuilt on upstream v0.1.5. If a race ever misses, the load may hang/crash; reboot and use the stable build. |
+| **Stable** (T49, recommended) | `dist/kstuff-ng-14.40-stable-T49.elf` | `6b66a11afab90a4f7befd07c65efa6ab1c171cc0b76b45fccc7bd7159b8330ef` | **~9.7 s** | 6661–6683 ms | Full readback verification of all four raced PTEs/descriptors + up to 3 retries, plus elfldr-hold (`EXTRA=0`). **Hardware-verified**: standby 15 s → wake (~12 s including full reinstall) → FPKG game keeps playing normally. |
+| **Turbo** (T50) | `dist/kstuff-ng-14.40-turbo-T50.elf` | `290c15046b565c5c553c4f376877010065ad2a7b56bfd551bccd1f72d3181286` | **~8.7 s** | ~5525 ms | Same wake/rest-mode fixes as stable; skips the ~1.14 s merged readback and trusts the worker reply. Not yet re-tested on hardware at release time. If a race ever misses, the load may hang/crash; reboot and use the stable build. |
 
 Both variants are built from this tree: `KSTUFF_SKIP_RACE_VERIFY=0` → stable, `=1` → turbo,
 with `KSTUFF_ELFLDR_HOLD=1 KSTUFF_ELFLDR_HOLD_EXTRA_MS=0`.
 
-## Measured timeline (T31/T33, same code path, cold boot)
+## v0.1.7: rest-mode wake fix (14.40)
+
+### Symptoms fixed
+- Wake from rest with an FPKG game mounted (or kept in the background) used to **hard-freeze**
+  during resume, or show **"无法继续使用此游戏 / Cannot continue using this game"** when
+  re-entering the game.
+
+### Root causes and fixes
+1. **`cleanup_kthread_resume_delta` used the wrong base for 14.40/14.42**
+   (`include/fpkg-firmware-profile.h`). The profile stored worker-relative `+0x470` as if it
+   were mailbox-relative, so the `RESUME_WORKER` handoff jumped to `0xffffffff807ae330`
+   (garbage) instead of the native `ppfs_cleanup_kthread_resume` at `0xffffffff80581af0`
+   (`worker + 0x470` = `mailbox - 0x22c3d0`). That wrong jump was the actual cause of the
+   hard freeze in earlier accel builds, not an in-kernel deadlock. Corrected delta for
+   14.40/14.42: `-0x22c3d0`.
+2. **Restored the native `RESUME_WORKER` path** (`src/uelf/fpkg_resume_worker.c`,
+   `src/fpkg/fpkg_manager.c`): the resume handler now enters
+   `ppfs_cleanup_kthread_resume`, and after the call verifies `pending == 0` and the worker
+   suspend bit is cleared. Synchronous trace points were added to
+   `/data/kstuff_wake_trace.log` (fsync'd immediately, since the normal klog relay is queued
+   and loses its tail on a hard freeze).
+3. **No resident-patch reuse when FPKG mounts are retained** (`fpkg_manager_resume`).
+   Reusing the resident patch with `mounts > 0` left the mount's kernel state un-restored
+   after wake ("无法继续使用此游戏"). Now the resident patch is reused only on a no-mount
+   resume (upstream PR #31 behavior); with retained mounts the wake path runs the full
+   sequence: wait for `SceAppswapIo` / `SceAppswapComp` / `SceTaskQ: a53mm` to settle
+   (3.3 s measured), reinstall the alias-1423 patch (~5.5 s), `restore_resume_contexts`, then
+   `RESUME_WORKER`. Total wake to `request=0x1 confirmed`: ~12 s.
+4. **A53 prewarm / alias prefetch are consumed once per boot**
+   (`src/fpkg/fpkg_manager.c`, `src/fpkg/fpkg_msgbuf_backend.c`, `src/fpkg/a53_transport.c`):
+   the prewarmed mailbox state and prefetched window are not reused across suspend (after
+   wake the A53/MP4 transport is reset), and the unused `probe_mailbox_fast()` path was
+   removed. This prevents `events=0` stalls on the first resume reinstall.
+
+### Verified test log (test49, 14.40, stable)
+```
+wake trace:
+manager-resume reuse=0 rejected=0 resident=0 mounts=1
+restore-ready-done rc=0
+worker-kekcall-begin → worker-kekcall-done pending=0 susp=0x0
+worker-restore-ok
+complete-gate-published req=0x1 ready=1
+```
+p3 log: wake at 349.386 s → APPSWAP/A53MM settled 352.843 s → alias-1423 worker
+`status=0 index=74 verified=74 publications=4` 361.325 s → `FPKG patch installed
+successfully` 361.334 s → `original FPKG I/O workers ready mounts=1` 361.353 s →
+`request=0x1 confirmed` 361.359 s. The FPKG game then kept reading/playing normally.
+
+## Measured timeline (T31/T33 code path, cold boot)
 
 ```
 core_main entry                 32.462 s
@@ -37,7 +86,10 @@ Turbo removes the merged readback: `41.65 → 50.32 s` = **8.67 s**.
 
 ## Upstream v0.1.5 sync
 
-Includes all upstream v0.1.5 fixes (rest-mode resume worker across firmwares via `cleanup_kthread_resume_delta`, reusable native/resident patch on no-mount resume, legacy PS4 FPKG fake-key handle generations, uelf resume/shared-area tweaks) with the accel deltas re-applied on top.
+Includes all upstream v0.1.5 fixes (rest-mode resume worker across firmwares via
+`cleanup_kthread_resume_delta`, reusable native/resident patch on no-mount resume, legacy
+PS4 FPKG fake-key handle generations, uelf resume/shared-area tweaks) with the accel
+deltas re-applied on top.
 
 ## What changed vs upstream v0.1.4/v0.1.5
 
@@ -50,18 +102,20 @@ Includes all upstream v0.1.5 fixes (rest-mode resume worker across firmwares via
    (used `0x2000`, 8 KB instead of 1.5 MB) and `ALIAS_RACE_GRACE_MS` used as `10` ms
    instead of 300 ms. Race window shrinks from ~1.8 s to ~10 ms; a missed race is retried
    by the verification loop in the stable build.
-3. **`src/fpkg/a53_transport.c`** — `initialize_mailbox()` gained a fast probe across the
-   known mailbox layouts (falls back to the original path when not applicable).
-4. **`src/fpkg/fpkg_manager.c/.h`** — A53 transport is pre-warmed in a background thread
+3. **`src/fpkg/fpkg_manager.c/.h`** — A53 transport is pre-warmed in a background thread
    started during `core_main`, hiding the first `IOCTL_START` coredump (~1.07 s);
-   `install_msgbuf()` waits for/reuses it.
-5. **`src/fpkg/fpkg_msgbuf_backend.c`** — after transport warm-up the first pre-read
+   `install_msgbuf()` waits for/reuses it. Prewarm/prefetch are consumed once per boot
+   (not reused across suspend).
+4. **`src/fpkg/fpkg_msgbuf_backend.c`** — after transport warm-up the first pre-read
    window (`0x100008`, ~1.14 s) is prefetched into a heap buffer in the background and
    reused by `alias_install_1423()` (heap allocation keeps the ELF's last LOAD `memsz`
    unchanged — a static 128 KB buffer makes elfldr silently skip the ELF).
-6. **`src/fpkg/fpkg_msgbuf_backend.c`** — merged four-race readback (`0x102e40`,
+5. **`src/fpkg/fpkg_msgbuf_backend.c`** — merged four-race readback (`0x102e40`,
    `0x1c478` bytes) verifies test/exec/disp/gate in one A53 round-trip; turbo build
    (`-DKSTUFF_SKIP_RACE_VERIFY=1`) skips it.
+6. **`src/uelf/fpkg_resume_worker.c` + `include/fpkg-firmware-profile.h`** — corrected
+   `cleanup_kthread_resume_delta` (14.40/14.42: `-0x22c3d0`) and restored the native
+   `RESUME_WORKER` cleanup path with post-call pending/suspend verification.
 7. **`Makefile`** — new build knobs: `ALIAS_RACE_GRACE_MS`, `ALIAS_RACE_COPY_SIZE`,
    `KSTUFF_SKIP_RACE_VERIFY`.
 
@@ -90,7 +144,7 @@ Requires the [ps5-payload-sdk](https://github.com/ps5-payload-dev/ps5-payload-sd
 `module/` submodules (`git submodule update --init`).
 
 ```sh
-# Stable (~9.83 s, autoload-safe)
+# Stable (~9.7 s, autoload-safe)
 make -j8 ALIAS_RACE_GRACE_MS=10 ALIAS_RACE_COPY_SIZE=0x2000 KSTUFF_SKIP_RACE_VERIFY=0 \
   KSTUFF_ELFLDR_HOLD=1 KSTUFF_ELFLDR_HOLD_EXTRA_MS=0
 # Turbo (~8.7 s, autoload-safe)
@@ -114,6 +168,8 @@ after the ELF starts instead of ~28–29 s.
 - The optimized build has been cold-boot-verified across many iterations (T12 → T31);
   the race always succeeded on the first attempt (`events=1`, 0 retries), so
   `worker verified=74 publications=4`.
+- Rest-mode wake with retained mounts was hardware-verified on 14.40 with T49 (stable):
+  wake completes in ~12 s and the mounted FPKG game keeps working.
 - Stable keeps full verification: a failed race retries, then returns
   `FPKG_PATCH_REBOOT_REQUIRED` (no crash, no bad mapping persists).
 - Turbo removes that check for 1.14 s. Prefer stable for daily use; comments/PRs welcome.
@@ -125,7 +181,8 @@ after the ELF starts instead of ~28–29 s.
 ## Credits & license
 
 Based on [Fenix46/kstuff-ng-14.xx](https://github.com/Fenix46/kstuff-ng-14.xx)
-(v0.1.4, GPL-3.0). Upstream README is kept at `README.upstream.md`.
+(v0.1.5, GPL-3.0). Upstream README is kept at `README.upstream.md`.
 This repository is distributed under the same GPL-3.0 license (`LICENSE`).
 
 Upstream v0.1.5 credits: Pyro1992, Zha0yuE (PR #28), xEsurient (PR #31); see `README.upstream.md`.
+Rest-mode investigation cross-checked against EchoStretch/kstuff-ng v1.06 / mja00's PR.

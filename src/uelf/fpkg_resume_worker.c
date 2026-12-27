@@ -15,14 +15,13 @@ static uint64_t relocated_worker(const struct fpkg_firmware_profile *profile)
 }
 
 /* ppfs_cleanup_kthread_resume, immediately after the ppfs_update helper
- * (found on 14.42 at mailbox-relative 0xffffffff80581af0, delta +0x470).
+ * (found on 14.42 at 0xffffffff80581af0 = worker+0x470; same worker-relative
+ * +0x470 on 14.40, where worker is 0xffffffff80581680 and the mailbox is
+ * 0xffffffff807adec0, so cleanup - mailbox = -0x22c3d0).
  * Synthetic-plaintext mounts have no SBL key pair, so they must NOT enter the
  * native ppfs_update_cmac_and_sbl_handle path (does not return for them);
  * this native cleanup entry actually wakes the parked ScePprPfsResumeWorker
- * kthread. Present with the same prologue and the same +0x188/+0x1a0/+0x198
- * offsets on every supported firmware's kernel ELF (14.20 excepted: it
- * reuses 14.22's delta, unverified on that kernel), so every profile carries
- * its own delta from mailbox instead of gating on 14.42 alone.
+ * kthread. The profile delta is signed and relative to sceSblServiceMailbox.
  * Credit for locating the function on 14.42: Zha0yuE. */
 static uint64_t relocated_ppfs_cleanup_kthread_resume(
     const struct fpkg_firmware_profile *profile)

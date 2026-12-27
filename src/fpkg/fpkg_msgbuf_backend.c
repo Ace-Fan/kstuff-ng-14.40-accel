@@ -104,6 +104,7 @@ static uint64_t alias_l2_get_mmu_handler_va(uint32_t firmware) {
 
 static uint8_t *g_alias_prefetch_buf;
 static volatile int g_alias_prefetch_state; /* 0 idle, 1 running, 2 ok, 3 fail */
+static int g_alias_prefetch_consumed;
 
 void fpkg_msgbuf_prefetch_read_1423(void) {
     if (g_alias_prefetch_state != 0)
@@ -174,8 +175,9 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
         while (g_alias_prefetch_state == 1)
             usleep(1000);
     }
-    if (g_alias_prefetch_state == 2 && g_alias_prefetch_buf &&
-        PRE_READ_LEN == ALIAS_1423_PRE_LEN) {
+    if (g_alias_prefetch_state == 2 && !g_alias_prefetch_consumed &&
+        g_alias_prefetch_buf && PRE_READ_LEN == ALIAS_1423_PRE_LEN) {
+        g_alias_prefetch_consumed = 1;
         __sync_synchronize();
         memcpy(pre, g_alias_prefetch_buf, PRE_READ_LEN);
     } else if (a53_transport_alias_read_1423((uint64_t)PRE_READ_BASE,

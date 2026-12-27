@@ -8,7 +8,9 @@
 #include "libkernel_getpid.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -68,6 +70,15 @@ __asm__(".text\n"
 
 static pthread_mutex_t g_fpkg_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_patch_installed;
+/* Set once the static kernel FPKG patch has been successfully installed and
+ * is believed to still be resident in kernel RAM. Unlike g_patch_installed
+ * (which is cleared on every suspend to close the readiness gate), this
+ * survives a suspend/resume cycle: rest mode is suspend-to-RAM, so the
+ * patched kernel pages persist. It is cleared only when the patch is known
+ * to be gone or uncertain (reboot required). Used to reuse the resident
+ * patch on a no-mount resume instead of re-driving the A53 page-table race,
+ * which deadlocks in-kernel on the first wake per boot. */
+static int g_patch_resident;
 static int g_fpkg_reboot_required;
 static pthread_t g_power_monitor_thread;
 static int g_power_monitor_started;
@@ -110,6 +121,32 @@ static struct power_monitor_state g_power_monitor = {
 };
 
 static int fpkg_manager_suspend(void);
+
+/* Synchronous trace for the wake path: the regular klog relay is queued and
+ * loses up to ~100 ms of lines when the console hard-freezes. Each mark is
+ * written and fsynced immediately so the last mark shows the exact step. */
+static void wake_tracef(const char *fmt, ...)
+{
+    char line[192];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line) - 2, fmt, ap);
+    va_end(ap);
+    if(n <= 0)
+        return;
+    if((size_t)n > sizeof(line) - 2)
+        n = (int)sizeof(line) - 2;
+    line[n++] = '\n';
+    line[n] = 0;
+    int fd = open("/data/kstuff_wake_trace.log",
+                  O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if(fd < 0)
+        return;
+    ssize_t wr = write(fd, line, (size_t)n);
+    (void)wr;
+    fsync(fd);
+    close(fd);
+}
 
 static int install_stage_failed(const char *stage, int result)
 {
@@ -447,9 +484,21 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
     uint64_t count = 0;
     if(!monitor->resume_mount_count)
         return 0;
+    wake_tracef("worker-restore-begin mounts=%u",
+                monitor->resume_mount_count);
     if(!profile || resolve_fpkg_kekcall_target() ||
        query_plaintext_fpkg_count(&count) || count != monitor->resume_mount_count)
+    {
+        wake_tracef("worker-restore-precheck-failed count=%llu", (unsigned long long)count);
         return -1;
+    }
+    /* test48: call the native RESUME_WORKER path again. The T43 hard hang was
+     * not the mailbox redirection itself: fpkg_resume_worker.c computed the
+     * ppfs_cleanup_kthread_resume target as mailbox + delta with delta=+0x470,
+     * landing at 0xffffffff807ae330 instead of 0xffffffff80581af0
+     * (worker+0x470) and jumping into unrelated kernel code. With the delta
+     * corrected to -0x22c3d0 the native cleanup-resume entry wakes the parked
+     * kthread, clears pending/suspend, and returns through syscall_after. */
     for(unsigned i = 0; i < monitor->resume_mount_count; ++i)
     {
         struct fpkg_resume_mount *mount = &monitor->resume_mounts[i];
@@ -457,6 +506,8 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
         uint8_t pending = 1, suspended = 1;
         if(!context)
             continue;
+        wake_tracef("worker-kekcall-begin i=%u ctx=%llx", i,
+                    (unsigned long long)context);
         if(fpkg_kekcall(KSTUFF_FPKG_CONTROL_MAGIC,
                        KSTUFF_FPKG_CONTROL_RESUME_WORKER,
                        KSTUFF_FPKG_PROTOCOL_VERSION, 0, context,
@@ -467,9 +518,16 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
            read_early_kernel(context + profile->pending_offset, &pending, 1) ||
            read_early_kernel(worker + 0xe5, &suspended, 1) ||
            pending || (suspended & 1))
+        {
+            wake_tracef("worker-verify-failed i=%u worker=%llx pending=%u susp=0x%x",
+                        i, (unsigned long long)worker, pending, suspended);
             return -1;
+        }
+        wake_tracef("worker-kekcall-done i=%u worker=%llx pending=%u susp=0x%x",
+                    i, (unsigned long long)worker, pending, suspended);
         mount->worker_context = 0;
     }
+    wake_tracef("worker-restore-ok");
     klog_printf("kstuff-ng: fpkg-resume: original FPKG I/O workers ready mounts=%u\n",
                monitor->resume_mount_count);
     clear_resume_shadow_state(monitor);
@@ -550,6 +608,7 @@ static int detect_console_target(enum fpkg_target_type *target)
 }
 
 static volatile int g_a53_prewarm_state; /* 0 idle, 1 running, 2 ok, 3 fail */
+static int g_a53_prewarm_consumed;
 static enum fpkg_target_type g_a53_prewarm_target;
 
 static void *a53_prewarm_thread(void *arg)
@@ -575,14 +634,14 @@ static void *a53_prewarm_thread(void *arg)
     };
     int rc = a53_transport_initialize(&options);
     g_a53_prewarm_target = target;
-    __sync_synchronize();
-    g_a53_prewarm_state = rc == 0 ? 2 : 3;
     klog_printf("kstuff-ng: DIAG A53 prewarm rc=%d target=%d\n", rc, (int)target);
     if(rc == 0)
     {
         extern void fpkg_msgbuf_prefetch_read_1423(void);
         fpkg_msgbuf_prefetch_read_1423();
     }
+    __sync_synchronize();
+    g_a53_prewarm_state = rc == 0 ? 2 : 3;
     return NULL;
 }
 
@@ -624,11 +683,15 @@ static int install_msgbuf(uint32_t firmware)
         while(g_a53_prewarm_state == 1)
             usleep(1000);
     }
-    if(g_a53_prewarm_state == 2 && g_a53_prewarm_target == target)
-    {
-        /* Transport was warmed up during core_main and is already initialized. */
-    }
-    else if(a53_transport_initialize(&options))
+    /* The prewarmed transport is only valid for the first (boot-time)
+     * install. After rest mode the A53/MP4 device has been reset and the
+     * coredump mailbox must be re-armed by a fresh initialize; otherwise
+     * the race event never arrives and resume is denied (black screen). */
+    const int use_prewarm = !g_a53_prewarm_consumed &&
+                            g_a53_prewarm_state == 2 &&
+                            g_a53_prewarm_target == target;
+    g_a53_prewarm_consumed = 1;
+    if(!use_prewarm && a53_transport_initialize(&options))
         return install_stage_failed("initialize MSGBUF A53 transport", -1);
     a53_transport_make_fpkg(&transport, 1, firmware);
     transport.quiet_mode = 1;
@@ -681,8 +744,11 @@ static int run_install_locked(void)
     if(result != FPKG_PATCH_SUCCESS && fpkg_has_critical_notification())
         result = FPKG_PATCH_REBOOT_REQUIRED;
     g_patch_installed = result == 0;
+    if(result == 0)
+        g_patch_resident = 1;
     if(result == FPKG_PATCH_REBOOT_REQUIRED)
     {
+        g_patch_resident = 0;
         g_fpkg_reboot_required = 1;
         if(!fpkg_has_critical_notification())
             fpkg_notify_critical("[!] CRITICAL FPKG install error: A53 state may be modified; reboot is required before another attempt");
@@ -992,19 +1058,54 @@ static int wait_for_appswap_a53mm_idle(kernel_event_flag_t event_flag)
 
 static int fpkg_manager_resume(struct power_monitor_state *monitor)
 {
-    int reuse = monitor->patch_reuse == FPKG_PATCH_REUSE_REJECTED &&
-                !monitor->early_resume_failed && !monitor->resume_mount_count;
+    /* The A53 page-table race (a53_transport_alias_race_1423) deadlocks
+     * in-kernel the first time it is re-driven after a wake from rest (seen
+     * on 14.42: the third race, the R-X exec alias, launches and never
+     * returns, hanging the console). A clean rejected PREPARE already lets us
+     * reuse the resident patch; extend that to the common no-mount resume.
+     * With no retained FPKG mounts there is no per-mount key/worker state to
+     * rebuild, and the static kernel patch survives suspend-to-RAM, so
+     * reusing it is both correct and avoids the hang. If the patch were in
+     * fact gone, FPKG support is simply off until the next cold boot, which
+     * is strictly better than an unrecoverable wake hang. */
+    /* accel/14.40 test49: the A53 alias-1423 install re-driven after wake
+     * used to die inside the A53 worker invocation, which we now know was
+     * the RESUME_WORKER handoff jumping to a wrong (mailbox-relative) address
+     * rather than the install itself (fixed in test48: cleanup delta
+     * -0x22c3d0). test47/test48 also showed that reusing the resident patch
+     * with retained mounts leaves the FPKG mount unusable after wake ("无法继续
+     * 使用此游戏"), because the native wake path rebuilds per-mount kernel
+     * state during reinstallation. So only reuse the resident patch when
+     * there are no retained mounts (upstream PR #31 behavior); with mounts
+     * take the full reinstall + restore_resume_contexts +
+     * resume_original_fpkg_workers path. */
+    int reuse_rejected = monitor->patch_reuse == FPKG_PATCH_REUSE_REJECTED &&
+                         !monitor->resume_mount_count;
+    int reuse_resident = g_patch_resident && !g_fpkg_reboot_required &&
+                         !monitor->resume_mount_count;
+    int reuse = !monitor->early_resume_failed &&
+                (reuse_rejected || reuse_resident);
+    wake_tracef("manager-resume reuse=%d rejected=%d resident=%d mounts=%u",
+                reuse, reuse_rejected, reuse_resident, monitor->resume_mount_count);
     monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
     klog_printf("kstuff-ng: fpkg-resume: %s\n",
-                reuse ? "preparation rejected; reusing verified FPKG patch"
-                      : "manager: validation begin");
+                reuse ? (reuse_rejected
+                         ? "preparation rejected; reusing verified FPKG patch"
+                         : "reusing resident FPKG patch (mounts=%u)")
+                      : "manager: validation begin",
+                reuse && !reuse_rejected
+                    ? (unsigned)monitor->resume_mount_count : 0U);
     if(!reuse && monitor->resume_requested == FPKG_RESUME_REQUEST &&
        (kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
     {
         if(wait_for_appswap_a53mm_idle(monitor->event_flag))
             return 1;
     }
+    klog_printf("kstuff-ng: fpkg-resume: wake restore_fpkg_ready begin reuse=%d\n",
+                reuse);
+    wake_tracef("restore-ready-begin");
     int result = restore_fpkg_ready(monitor->event_flag, reuse);
+    wake_tracef("restore-ready-done rc=%d", result);
     if(!result)
         monitor->patch_reuse = FPKG_PATCH_REUSE_VERIFIED;
     klog_printf("kstuff-ng: fpkg-resume: manager: validation end rc=%d\n", result);
@@ -1064,6 +1165,7 @@ static void complete_resume_gate_request(struct power_monitor_state *monitor,
             monitor->await_resume_request = 1;
         }
     }
+    wake_tracef("complete-gate req=0x%x ready=%d", monitor->resume_requested, ready);
     uint64_t result = ready ? FPKG_RESUME_READY : FPKG_RESUME_FAILED;
     int first_attempt = !monitor->completion_bits;
     monitor->completion_bits = FPKG_RESUME_ACK | result | FPKG_RESUME_IDLE;
@@ -1073,6 +1175,7 @@ static void complete_resume_gate_request(struct power_monitor_state *monitor,
             klog_printf("kstuff-ng: fpkg-resume: completion publication failed; retaining response\n");
         return;
     }
+    wake_tracef("complete-gate-published req=0x%x ready=%d", monitor->resume_requested, ready);
     klog_printf("kstuff-ng: fpkg-resume: request=0x%x %s\n",
                monitor->resume_requested, ready ? "confirmed" : "denied");
     monitor->resume_requested = 0;
@@ -1084,10 +1187,19 @@ static int restore_sleep_security_flag(struct power_monitor_state *monitor)
     if(!monitor->security_flag_restore_pending)
         return 0;
     uint32_t flags = 0;
+    klog_printf("kstuff-ng: fpkg-resume: wake secflag wait-lock\n");
     kstuff_krw_lock();
-    int failed = kernel_get_secflags(&flags) ||
-                 ((flags & FPKG_SLEEP_SECURITY_FLAG) == 0 &&
-                  kernel_set_secflags(flags | FPKG_SLEEP_SECURITY_FLAG));
+    klog_printf("kstuff-ng: fpkg-resume: wake secflag locked; read\n");
+    int read_failed = kernel_get_secflags(&flags);
+    klog_printf("kstuff-ng: fpkg-resume: wake secflag read rc=%d flags=0x%x\n",
+                read_failed, flags);
+    int failed = read_failed;
+    if(!failed && (flags & FPKG_SLEEP_SECURITY_FLAG) == 0)
+    {
+        klog_printf("kstuff-ng: fpkg-resume: wake secflag write\n");
+        failed = kernel_set_secflags(flags | FPKG_SLEEP_SECURITY_FLAG);
+        klog_printf("kstuff-ng: fpkg-resume: wake secflag write rc=%d\n", failed);
+    }
     kstuff_krw_unlock();
     if(failed)
     {
@@ -1145,14 +1257,22 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
         return;
     }
     uint64_t request = 0;
+    if(monitor->security_flag_restore_pending)
+        klog_printf("kstuff-ng: fpkg-resume: wake poll enter working=%d state=%u\n",
+                    working, state);
     int rc = sceKernelPollEventFlag(g_resume_gate, FPKG_POWER_REQUESTS,
                                     EVENT_FLAG_WAITMODE_OR, &request);
+    if(monitor->security_flag_restore_pending)
+        klog_printf("kstuff-ng: fpkg-resume: wake poll done rc=%d raw=0x%llx\n",
+                    rc, (unsigned long long)request);
     request &= FPKG_POWER_REQUESTS;
     if(rc != 0 || !request)
     {
         monitor->deferred_resume_polls = 0;
         return;
     }
+    klog_printf("kstuff-ng: fpkg-resume: wake gate req=0x%llx state=%u working=%d\n",
+                (unsigned long long)request, state, working);
     if(request == FPKG_RESUME_REQUEST && !working)
     {
         /* Give OnResume a bounded grace window to publish WORKING or
@@ -1188,6 +1308,8 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
         return;
     }
     monitor->resume_requested = (int)request;
+    if(request != FPKG_SUSPEND_PREPARE)
+        wake_tracef("req-enter 0x%llx state=%u working=%d", (unsigned long long)request, state, working);
     if(request == FPKG_SUSPEND_PREPARE)
     {
         if(monitor->security_flag_restore_pending)
@@ -1231,22 +1353,28 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
         complete_resume_gate_request(monitor, 0);
         return;
     }
+    wake_tracef("secflag-restore-begin");
     if(restore_sleep_security_flag(monitor))
     {
+        wake_tracef("secflag-restore-failed");
         complete_resume_gate_request(monitor, 0);
         return;
     }
+    wake_tracef("secflag-restore-ok");
     if(request == FPKG_SUSPEND_CANCEL)
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
     monitor->await_resume_request = 0;
     uint64_t count = 0;
+    wake_tracef("query-count-begin");
     if(query_plaintext_fpkg_count(&count))
     {
+        wake_tracef("query-count-failed");
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
         monitor->await_resume_request = 1;
         complete_resume_gate_request(monitor, 0);
         return;
     }
+    wake_tracef("query-count-ok count=%llu mounts=%u", (unsigned long long)count, monitor->resume_mount_count);
     if(!count)
     {
         /* The mount owns the callback entries. Once its key-pair lifetime
@@ -1273,9 +1401,12 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
     int restore_ctx_failed = 0;
     if(!monitor->early_resume_failed && monitor->early_resume_armed)
     {
+        wake_tracef("restore-ctx-lock-begin");
         kstuff_krw_lock();
+        wake_tracef("restore-ctx-locked");
         restore_ctx_failed = restore_resume_contexts(monitor);
         kstuff_krw_unlock();
+        wake_tracef("restore-ctx-done rc=%d", restore_ctx_failed);
     }
     if(monitor->early_resume_failed || restore_ctx_failed)
     {
@@ -1338,7 +1469,11 @@ static void *power_monitor_main(void *arg)
          * consumer before ShellCore reaches the gate. Consume app-resume
          * requests only in awake states; synchronous preparation must also
          * work before suspend. */
+        if(monitor->security_flag_restore_pending && working)
+            klog_printf("kstuff-ng: fpkg-resume: wake loop state=%u before poll\n", state);
         poll_power_gate_request(monitor, working, state);
+        if(monitor->security_flag_restore_pending && working)
+            klog_printf("kstuff-ng: fpkg-resume: wake loop state=%u after poll\n", state);
         if(!working)
         {
             power_monitor_fail_closed(monitor, 1);
@@ -1359,9 +1494,12 @@ static void *power_monitor_main(void *arg)
                 int worker_restore_failed = 0;
                 if(result == 0)
                 {
+                    wake_tracef("worker-lock-begin");
                     kstuff_krw_lock();
+                    wake_tracef("worker-locked");
                     worker_restore_failed = resume_original_fpkg_workers(monitor);
                     kstuff_krw_unlock();
+                    wake_tracef("worker-unlocked rc=%d", worker_restore_failed);
                 }
                 if(result == 0 && worker_restore_failed)
                 {

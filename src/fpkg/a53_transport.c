@@ -371,47 +371,8 @@ static int find_mp4_device(void) {
     return -1;
 }
 
-static int probe_mailbox_fast(void) {
-    for (size_t i = 0;
-         i < sizeof(g_mailbox_layouts) / sizeof(g_mailbox_layouts[0]);
-         i++) {
-        const struct mailbox_layout *l = &g_mailbox_layouts[i];
-        uint32_t state = 0, flags = 0;
-        uint64_t buffer = 0, iommu = 0, raw_size = 0;
-        if (kread32_checked(g_mp4sc + l->state, &state) != 0 ||
-            kread32_checked(g_mp4sc + l->flags, &flags) != 0)
-            continue;
-        if ((flags & 0xffffU) != 0x212U)
-            continue;
-        const uint32_t phases = (state & 0xffffU) & ~0x10U;
-        if (phases != 3U && phases != 7U && phases != 0xfU)
-            continue;
-        if (kread64_checked(g_mp4sc + l->buffer, &buffer) != 0 ||
-            kread64_checked(g_mp4sc + l->iommu, &iommu) != 0 ||
-            kread64_checked(g_mp4sc + l->size, &raw_size) != 0)
-            continue;
-        if ((buffer >> 40) != 0xffffffULL ||
-            (buffer & 0xfffffULL) != 0 ||
-            !iommu || (iommu & 0xfffULL) != 0 ||
-            raw_size < 0x200000ULL || raw_size > UINT32_MAX)
-            continue;
-        g_state_addr = g_mp4sc + l->state;
-        g_flags_addr = g_mp4sc + l->flags;
-        g_buffer_slot = g_mp4sc + l->buffer;
-        g_iommu_slot = g_mp4sc + l->iommu;
-        g_size_slot = g_mp4sc + l->size;
-        g_initialized = 1;
-        klog_printf("kstuff-ng: DIAG MAILBOX fast probe layout=%u state=0x%x flags=0x%x\n",
-                    (unsigned)i, state, flags);
-        return 0;
-    }
-    return -1;
-}
-
 static int initialize_mailbox(void) {
     const char *path = "/dev/mp4/dump";
-    if (probe_mailbox_fast() == 0)
-        return 0;
     uint64_t original_auth = swap_auth(SYSCORE_AUTH_ID);
     int result = -1;
     int fd = -1;
