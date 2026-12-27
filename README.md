@@ -179,6 +179,7 @@ The output is **`kstuff.elf`** in the repository root. To reproduce a specific p
 | `KSTUFF_KELF_NO_TF` | `1` | 14.xx no-TF trap path. |
 | `KSTUFF_FPKG_P2` | `1` | No-TF FPKG hooks (needs `KSTUFF_KELF_NO_TF=1`). |
 | `KSTUFF_FSELF_P3` | `1` | No-TF FSELF hooks (needs `KSTUFF_KELF_NO_TF=1`). |
+| `KSTUFF_P3_FILE_LOG` | `0` | Set to `1` to mirror 14.xx P3 diagnostic lines to `/data/kstuff_p3.log`. |
 | `KSTUFF_FSELF_P3_NOXO` | `1` | Keeps fake-signed modules off the execute-only path. |
 | `FPKG_A53_LD` | SDK `clang -fuse-ld=lld -Wl,--image-base=0` | Linker for the A53 FPKG worker. |
 | `FPKG_RESUME_TIMEOUT_US` | `60000000` | Sets the compiled FPKG resume timeout in microseconds. |

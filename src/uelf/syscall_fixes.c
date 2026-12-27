@@ -177,17 +177,19 @@ void handle_syscall_mprotect_notf(uint64_t* regs)
     const uint64_t td = regs[RDI];
     if(!td)
         return;
-    uint64_t proc = 0, frame = 0;
-    if(kpeek64_checked(td + td_proc, &proc) || !proc)
+    uint64_t proc = 0;
+    uint64_t uap[3];
+    // sy_call(td, uap) receives unpacked syscall arguments in rsi for direct
+    // mprotect, indirect syscall/__syscall, and KEKCALL_REMOTE_SYSCALL alike.
+    if(kpeek64_checked(td + td_proc, &proc) || !proc
+    || copy_from_kernel(uap, regs[RSI], sizeof(uap)))
         return;
-    if(kpeek64_checked(td + td_frame, &frame) || !frame)
+    uint64_t addr = uap[0];
+    uint64_t len = uap[1];
+    uint64_t prot = uap[2];
+    if(!len || addr + len < addr)
         return;
-    uint64_t addr = 0, len = 0, prot = 0;
-    if(copy_u64_from_kernel(&addr, frame + iret_rdi)
-    || copy_u64_from_kernel(&len, frame + iret_rsi)
-    || copy_u64_from_kernel(&prot, frame + iret_rdx))
-        return;
-    if(!len)
+    if((prot & 7) == 0)
         return;
     (void)widen_vmem_range(proc, addr, len, (int)prot);
 }
