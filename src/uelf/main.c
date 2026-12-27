@@ -126,7 +126,11 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
     {
         METRIC_INC(syscall_fself_dispatches);
         observe_syscall_armed(KSTUFF_SYSCALL_EXECVE);
+#if KSTUFF_KELF_NO_TF
+        handle_syscall_execve_notf(regs);
+#else
         handle_fself_syscall(regs);
+#endif
         RETURN_HANDLE_SYSCALL();
     }
     if(IS(dynlib_load_prx))
