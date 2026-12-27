@@ -38,17 +38,18 @@ struct fpkg_firmware_profile {
     int32_t cleanup_kthread_resume_delta;
 };
 static const struct fpkg_firmware_profile fpkg_firmware_profiles[] = {
-    /* 14.00 has no kernel ELF available; worker/delta retain the older
-     * unverified values and should be checked against kernel_1400.elf. */
+    /* 14.00: worker and cleanup_resume (worker + 0x470 = 0xffffffff80581280)
+     * come from upstream 8efd128 relocation-table mapping; no local
+     * kernel_1400.elf to verify them against. */
     {0x1400U, 0x6a09b0U, 0x6a13a2U, 0x6a1086U,
      0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
      FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
      FPKG_VERIFY_SUCCESS_PACKED_STACK_150,
      UINT64_C(0xffffffff80210000), UINT64_C(0xffffffff80ef0000),
      UINT64_C(0xffffffff83bda778), UINT64_C(0xffffffff804655a0),
-     UINT64_C(0xffffffff804655a8), UINT64_C(0xffffffff80581280),
+     UINT64_C(0xffffffff804655a8), UINT64_C(0xffffffff80580e10),
      UINT64_C(0xffffffff807acf10), 0x198U, 0x1a0U,
-     0x474U, 0x478U, -0x9b0},
+     0x474U, 0x478U, 0x470},
     {0x1410U, 0x6a09b0U, 0x6a13a2U, 0x6a1086U,
      0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
      FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
@@ -67,10 +68,10 @@ static const struct fpkg_firmware_profile fpkg_firmware_profiles[] = {
      UINT64_C(0xffffffff80469ba8), UINT64_C(0xffffffff80581280),
      UINT64_C(0xffffffff807ad0b0), 0x198U, 0x1a0U,
      0x474U, 0x478U,
-     /* Not verified against a 14.20 kernel ELF; the worker anchor was not
-      * revalidated and the delta was reused from 14.22. Check against
-      * kernel_1420.elf before enabling rest-mode mount resume here. */
-     0x470},
+     /* Not verified against a 14.20 kernel ELF; cleanup_resume
+      * 0xffffffff805812c0 comes from upstream #107 relocation mapping
+      * (delta 0x40 from worker 0xffffffff80581280). */
+     0x40},
     {0x1422U, 0x6a09b0U, 0x6a13a2U, 0x6a1086U,
      0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
      FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
