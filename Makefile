@@ -73,6 +73,7 @@ FPKG_ALIAS_OBJ := $(FPKG_BUILD)/fpkg_alias_embed.o
 YASM   ?= yasm
 NASM   ?= nasm
 HOSTCC ?= gcc
+KELF_LD ?= $(HOSTCC)
 HOSTAR    ?= ar
 HOSTSTRIP ?= strip
 
@@ -95,12 +96,16 @@ all: kstuff.elf
 kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) Makefile
 	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(LDLIBS) -Wl,-s
 
+CORE_CFLAGS := $(CFLAGS) -O0 -fno-stack-protector -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
+# Keep the src/core rule before the generic %.o rule: GNU make 3.81 (macOS)
+# picks the first matching pattern rule, and core_main must build with
+# CORE_CFLAGS (-O0), not the default -Os.
+src/core/%.o: src/core/%.c $(BUILD_CONFIG)
+	$(CC) $(CPPFLAGS) $(CORE_CFLAGS) -Wno-unused-function -Wno-unused-variable -Wno-parentheses -Wno-format -Wno-string-plus-int -c -o $@ $<
+
 %.o: %.c $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
-CORE_CFLAGS := $(CFLAGS) -O0 -fno-stack-protector -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
-src/core/%.o: src/core/%.c $(BUILD_CONFIG)
-	$(CC) $(CPPFLAGS) $(CORE_CFLAGS) -Wno-unused-function -Wno-unused-variable -Wno-parentheses -Wno-format -Wno-string-plus-int -c -o $@ $<
 src/structs.inc: src/structs-ps5.inc
 	cp $< $@
 
@@ -108,13 +113,13 @@ src/kelf.o: src/kelf.asm src/structs.inc $(BUILD_CONFIG)
 	$(YASM) -f elf64 -g dwarf2 $< -o $@
 
 src/kelf: src/kelf.o
-	$(HOSTCC) -nostdlib -shared $< -o $@
+	$(KELF_LD) -nostdlib -shared $< -o $@
 
 src/kelf_notf.o: src/kelf.asm src/kelf_notf.inc src/structs.inc $(BUILD_CONFIG)
 	$(YASM) -f elf64 -g dwarf2 -DKELF_NO_TF $< -o $@
 
 src/kelf_notf: src/kelf_notf.o
-	$(HOSTCC) -nostdlib -shared $< -o $@
+	$(KELF_LD) -nostdlib -shared $< -o $@
 
 src/blob_embed.o: src/blob_embed.c src/kelf src/kelf_notf src/uelf/uelf.bin $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
