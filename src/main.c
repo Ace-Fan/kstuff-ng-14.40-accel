@@ -167,14 +167,17 @@ static void* p3_writer(void* arg)
             // Bypasses the relay so it keeps beating while the relay loop is stuck.
             last_hb = now;
             int st = s_p3_stage;
+            uint64_t stage_ms = s_p3_stage_ms;
             uint64_t busy = s_p3_klog_busy_since;
+            uint64_t for_ms = (stage_ms && now > stage_ms) ? (now - stage_ms) : 0;
+            uint64_t busy_ms = (busy && now > busy) ? (now - busy) : 0;
             char hb[256];
             int m = snprintf(hb, sizeof(hb),
                 "%lu.%03lu kstuff-ng: DIAG P3 writer hb stage=%s for_ms=%lu iter=%lu klog_busy_ms=%lu\n",
                 (unsigned long)(now / 1000), (unsigned long)(now % 1000),
                 st >= 0 && st < P3_ST_COUNT ? s_p3_stage_names[st] : "?",
-                (unsigned long)(now - s_p3_stage_ms), (unsigned long)s_p3_iter,
-                (unsigned long)(busy ? now - busy : 0));
+                (unsigned long)for_ms, (unsigned long)s_p3_iter,
+                (unsigned long)busy_ms);
             if(m > 0)
             {
                 p3_queue_put(&s_p3_file, hb, (size_t)m < sizeof(hb) ? (size_t)m : sizeof(hb) - 1);
@@ -192,7 +195,8 @@ static void* p3_writer(void* arg)
         write(fd, batch, len);
         fsync(fd);
         __atomic_add_fetch(&s_p3_file.drained, 1, __ATOMIC_RELAXED);
-        uint64_t took = p3_now_ms() - start;
+        uint64_t end = p3_now_ms();
+        uint64_t took = end > start ? end - start : 0;
         if(took >= 1000)
             p3_relay("kstuff-ng: DIAG P3 fsync slow ms=%lu bytes=%lu\n", (unsigned long)took, (unsigned long)len);
     }
