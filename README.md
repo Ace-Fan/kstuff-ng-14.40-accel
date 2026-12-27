@@ -25,6 +25,62 @@
 
 **[kstuff-ng](https://github.com/EchoStretch/kstuff-ng)** is the next-generation PlayStation 5 kstuff payload, built on **[sleirsgoevy's original kstuff](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb)** in the `bd-jb` branch of `ps4jb-payloads`. See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for published builds and release notes.
 
+---
+
+> [!NOTE]
+> **Accel fork build (v1.06 base)** — see [Accel fork: faster 14.xx FPKG load](#accel-fork-faster-14xx-fpkg-load) below. This branch is upstream **v1.06** with only the 14.xx alias-L2 FPKG install path accelerated (about 45 s → 8.5 s on 14.40). Everything else is unchanged from upstream v1.06.
+
+## Accel fork: faster 14.xx FPKG load
+
+This branch (`v106-accel`) starts from [EchoStretch/kstuff-ng v1.06](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.06) and speeds up the 14.23/14.40 FPKG install path (alias-L2 race + GET_MMU dispatch gate). Compatibility, FSELF hooks, rest-mode handling and the rest of the payload are unchanged.
+
+What changed:
+
+1. **Race spin exits early.** `a53_transport_alias_send_1423()` no longer spins the full 8000 ms window: after the coredump event becomes readable it keeps overwriting the builder word for `ALIAS_RACE_GRACE_MS` (default 10 ms) and stops. Every race now ends with `end=grace`, `events=1`.
+2. **`ALIAS_RACE_COPY_SIZE` (default `0x2000`).** The command-1 load only copies the region covering the `0x4044` read (upstream copied `0x171140` bytes), cutting each race event from ~2.9 s to ~1.03 s.
+3. **Merged pre-flight read + merged readback.** L1[1], L2[0x1C0/0x1C8/0x1C9] and the GET_BACKTRACE / GET_MMU dispatch window are read in a single A53 roundtrip; the 4 races (exec → disp → test → gate) run back to back and are verified by one merged `0x1C478`-byte readback with up to 3 retries.
+4. **Turbo asset** (`KSTUFF_SKIP_RACE_VERIFY=1`, default `0`): skips that merged readback. The worker's own write-readback of the 4 FPKG records, its dispatch-window restore readback, and the nonce/marker/status/index/verified/publications reply check are still enforced.
+5. **Timing log** (diagnostic only): P3 file/klog writer threads start at `main()` entry and the install path emits `DIAG ALIAS phase=...`, `DIAG RACE spin_off=...` and `DIAG INSTALL result=... total_ms=...` through `kstuff_p3_log()` into `/data/kstuff_p3.log`.
+6. **macOS host build fixes** in the Makefile (`KELF_LD`, host pattern-rule order, `HOSTCC/HOSTAR/HOSTSTRIP/HOSTOBJCOPY` overridable).
+
+Measured on 14.40 retail (autoload 8/8, no freeze, no rollback):
+
+| Phase | stable | turbo |
+|---|---|---|
+| Pre-flight (merged read + checks + blob upload) | ~2.0 s | ~2.0 s |
+| 4 × race (`event_ms` 1010–1020, `spin_end_ms` 1020–1030) | 4.16 s | 4.16 s |
+| Merged readback (`test_ok=exec_ok=disp_ok=gate_ok=1`) | 1.18 s | — |
+| Worker invocation | 1.05 s | 1.05 s |
+| **`DIAG INSTALL result=0 total_ms`** | **8491 ms** | **7494 ms** (boot) / 8658 ms (wake) |
+
+Hardware status:
+
+- **stable**: cold boot ok (8/8 autoload, install `8491 ms`, readback `test_ok/exec_ok/disp_ok/gate_ok=1`, 0 retries). Standby→wake not re-run on this exact asset (turbo, same code with the readback kept, passed it).
+- **turbo**: cold boot ok (`7494 ms`) and standby→wake ok (`state=300 → state=1000 → wake gate req=0x1 → DIAG INSTALL result=0 total_ms=8658 → request=0x1 confirmed`, wake trace `worker-kekcall-done pending=0`).
+
+> [!WARNING]
+> Known limit of the turbo asset: it skips the post-race readback, so a race that did not land (or landed partially) is detected only afterwards, via the worker response magic/nonce/counters. That failure path normally reports `worker invocation failed` / `worker result invalid` and requires a reboot; a dirty A53 page-table entry from a partial write can hang the current session until a power cycle. Page-table writes are RAM state rebuilt on boot, so a reboot is always recoverable.
+
+Build:
+
+```sh
+# stable (default)
+make -j8 KSTUFF_SKIP_RACE_VERIFY=0
+# turbo
+make -j8 KSTUFF_SKIP_RACE_VERIFY=1
+# optional knobs: ALIAS_RACE_GRACE_MS=10 ALIAS_RACE_COPY_SIZE=0x2000
+```
+
+Release tag: [`v1.06-accel`](https://github.com/Ace-Fan/kstuff-ng-14.40-accel/releases/tag/v1.06-accel)
+
+| Asset | SHA-256 |
+|---|---|
+| `kstuff-ng-14xx-v106-accel-stable.elf` | `9573b9d03306792ffa3686aec904f781609fec1668245fde33b8462e39bf52ab` |
+| `kstuff-ng-14xx-v106-accel-turbo.elf` | `f3cef3afc5ad980698444402f49082696d5a6c84d1d4a2d5ffec0a67fe0f65d3` |
+| `kstuff-ng-14xx-v106-accel-v1.06.zip` | `see release notes` |
+
+---
+
 ## What it does
 
 kstuff-ng provides kernel and shell patches for **fake packages (FPKGs)** and **fake-signed executables (FSELFs)** on the PlayStation 5. It includes package and executable handling, NPDRM license handling, PFS cryptography, and the system integration needed to keep these components working together.
