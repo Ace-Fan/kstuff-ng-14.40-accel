@@ -575,43 +575,6 @@ int find_proc(const char* name)
 #if KSTUFF_KELF_NO_TF
 // Kernel address of the UELF shared area, for main.c's probe relay.
 uint64_t kstuff_shared_area_kernel;
-
-intptr_t kernel_get_vmem_entry(int pid, unsigned long addr);
-
-// The DR-based mprotect fix is gone on 14.xx, so widen each entry's max_protection (u16 at +0x66) and let the real mprotect update the page tables.
-int kstuff_widen_max_prot(int pid, uint64_t addr, uint64_t len, int prot)
-{
-    intptr_t entry = kernel_get_vmem_entry(pid, addr);
-    if(!entry)
-        return -1;
-    uint16_t want = (uint16_t)((prot & 7) | 1);
-    while(entry)
-    {
-        uint64_t start;
-        uint16_t prot_cur, max_prot;
-        uint32_t flags;
-        if(kernel_copyout(entry + 0x20, &start, sizeof(start)))
-            return -1;
-        if(start >= addr + len)
-            break;
-        if(kernel_copyout(entry + 0x64, &prot_cur, sizeof(prot_cur))
-        || kernel_copyout(entry + 0x66, &max_prot, sizeof(max_prot))
-        || kernel_copyout(entry + 0x140, &flags, sizeof(flags)))
-            return -1;
-        klog_printf("kstuff-ng: DIAG MP pid=%d start=0x%lx prot=0x%x max=0x%x flags=0x%x want=0x%x\n",
-            pid, (unsigned long)start, prot_cur, max_prot, flags, want);
-        // A zero max_protection means "kernel default"; OR-ing bits into it would narrow it.
-        if(max_prot && (max_prot & want) != want)
-        {
-            max_prot |= want;
-            if(kernel_copyin(&max_prot, entry + 0x66, sizeof(max_prot)))
-                return -1;
-        }
-        if(kernel_copyout(entry + 0x08, &entry, sizeof(entry)))
-            return -1;
-    }
-    return 0;
-}
 #endif
 
 static uint64_t remote_syscall(int pid, int nr,
@@ -620,10 +583,6 @@ static uint64_t remote_syscall(int pid, int nr,
                                uint64_t arg4, uint64_t arg5)
 {
     uint64_t args[6] = {arg0, arg1, arg2, arg3, arg4, arg5};
-#if KSTUFF_KELF_NO_TF
-    if(nr == SYS_mprotect)
-        kstuff_widen_max_prot(pid, arg0, arg1, (int)arg2);
-#endif
     uint64_t ret = kekcall(pid, nr, (uint64_t)args, 0, 0, 0, KEKCALL_REMOTE_SYSCALL);
 #if KSTUFF_KELF_NO_TF
     if(nr == SYS_mprotect && ret)
