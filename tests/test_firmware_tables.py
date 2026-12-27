@@ -164,13 +164,23 @@ class FirmwareTablesTests(unittest.TestCase):
         entries = re.findall(r"\{(.*?)\}", m_arr.group(1), re.S)
         seen_fws: list[int] = []
 
+        has_cleanup_resume = "cleanup_resume" in prof_txt
         for entry in entries:
             fw = int(re.search(r"0x([0-9a-fA-F]+)U", entry).group(1), 16)
             seen_fws.append(fw)
             self.assertLessEqual(fw, max_fw)
             u64s = [int(x, 16) for x in re.findall(r"UINT64_C\((0x[0-9a-fA-F]+)\)", entry)]
-            self.assertEqual(len(u64s), 7, f"expected 7 UINT64_C values for {hex(fw)}")
-            _, data_base, _, _, _, _, mailbox = u64s
+            if has_cleanup_resume:
+                self.assertIn(len(u64s), (7, 8), f"expected 7 or 8 UINT64_C values for {hex(fw)}")
+            else:
+                self.assertEqual(len(u64s), 7, f"expected 7 UINT64_C values for {hex(fw)}")
+            text_base, data_base, _, _, _, worker, mailbox = u64s[:7]
+            if len(u64s) == 8:
+                cleanup_resume = u64s[7]
+                self.assertGreaterEqual(cleanup_resume, text_base, hex(fw))
+                self.assertLess(cleanup_resume, text_base + 0x2000000, hex(fw))
+                self.assertLess(abs(cleanup_resume - worker), 0x10000, hex(fw))
+                self.assertGreater(abs(cleanup_resume - mailbox), 0x10000, hex(fw))
 
             fw_key = f"{fw >> 8:x}_{fw & 0xff:02x}"
             defs, _ = _parse_offset_table(REPO_ROOT / f"src/core/offsets/{fw_key}.h")
