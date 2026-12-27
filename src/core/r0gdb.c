@@ -9,6 +9,7 @@
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <sys/thr.h>
+#include <machine/sysarch.h>
 #include <signal.h>
 #include <netinet/in.h>
 #include <netinet/ip6.h>
@@ -266,6 +267,14 @@ static int find_current_tss_cpu(void)
     return -1;
 }
 
+// Write only the IST slots: the scheduler updates rsp0 on every switch, and putting back a stale one corrupts another thread's kernel stack.
+static void write_tss_ists(uint64_t tss, uint64_t ist3, uint64_t ist4, uint64_t ist6)
+{
+    uint64_t ist34[2] = {ist3, ist4};
+    copyin(tss + 0x34, ist34, sizeof(ist34)); // IST3, IST4
+    copyin(tss + 0x4c, &ist6, sizeof(ist6));  // IST6
+}
+
 static int r0gdb_setup(void)
 {
     if(init_run)
@@ -301,17 +310,11 @@ static int r0gdb_setup(void)
     {
         uint64_t tss_for_cpu = offsets.tss_array + cpu * 0x68;
         uint64_t gadget_stack = gadget_stacks[cpu];
-        char utss[0x68];
-        copyout(utss, tss_for_cpu, 0x68);
-        og_tss[cpu][0] = *(volatile uint64_t*)(utss+0x34);
-        og_tss[cpu][1] = *(volatile uint64_t*)(utss+0x3c);
-        og_tss[cpu][2] = *(volatile uint64_t*)(utss+0x4c);
+        copyout(og_tss[cpu], tss_for_cpu + 0x34, 16);
+        copyout(&og_tss[cpu][2], tss_for_cpu + 0x4c, 8);
         if(cpu == active_cpu)
-            kstack = *(volatile uint64_t*)(utss+0x3c) - 0x28;
-        *(volatile uint64_t*)(utss+0x34) = gadget_stack + 0xe0;
-        *(volatile uint64_t*)(utss+0x3c) = gadget_stack + 0x1f0;
-        *(volatile uint64_t*)(utss+0x4c) = gadget_stack + 0x440;
-        copyin(tss_for_cpu, utss, 0x68);
+            kstack = og_tss[cpu][1] - 0x28;
+        write_tss_ists(tss_for_cpu, gadget_stack + 0xe0, gadget_stack + 0x1f0, gadget_stack + 0x440);
     }
     uint64_t active_stack = gadget_stacks[active_cpu];
     kframe = active_stack + 0x1c8;
@@ -340,7 +343,7 @@ static int r0gdb_setup(void)
     gate[4] = 6;
     copyin(offsets.idt+179*16, gate, 16);
     init_run = 1;
-    klog_printf("kstuff-ng: DIAG SET_OK r0gdb_setup done (idt gates installed)\n"); diag_settle(150000);
+    LOAD_LOG("kstuff-ng: DIAG SET_OK r0gdb_setup done (idt gates installed)\n"); diag_settle(150000);
     return 0;
 }
 
@@ -349,12 +352,7 @@ static void r0gdb_restore_gates(void)
     for(int cpu = 0; cpu < R0GDB_CPU_COUNT; cpu++)
     {
         uint64_t tss_for_cpu = offsets.tss_array + cpu * 0x68;
-        char utss[0x68];
-        copyout(utss, tss_for_cpu, 0x68);
-        *(volatile uint64_t*)(utss+0x34) = og_tss[cpu][0];
-        *(volatile uint64_t*)(utss+0x3c) = og_tss[cpu][1];
-        *(volatile uint64_t*)(utss+0x4c) = og_tss[cpu][2];
-        copyin(tss_for_cpu, utss, 0x68);
+        write_tss_ists(tss_for_cpu, og_tss[cpu][0], og_tss[cpu][1], og_tss[cpu][2]);
     }
 
     copyin(offsets.idt+1*16, og_idt1, 16);
@@ -363,6 +361,8 @@ static void r0gdb_restore_gates(void)
 }
 
 static int set_user_gsbase(uint64_t base);
+static __attribute__((noinline)) int set_user_gsbase_swap(uint64_t base, uint64_t* prev_out, int* have_prev_out);
+static int restore_user_gsbase(uint64_t base);
 
 // 14.xx never delivers a kernel-mode #DB, so return to user by ret into add_rsp_iret with the user iret frame placed 0xe8 above it.
 static void run_in_kernel_rop(struct regs* regs, uint64_t chain)
@@ -381,7 +381,12 @@ int r0gdb_rop_mode(void)
 {
     static int mode = -1;
     if(mode < 0)
-        mode = (r0gdb_get_fw_version() >> 16) >= 0x1400;
+    {
+        uint32_t ver = r0gdb_get_fw_version();
+        if(ver == 0)
+            return 0;
+        mode = (ver >> 16) >= 0x1400;
+    }
     return mode;
 }
 
@@ -394,13 +399,18 @@ static uint64_t rop_kfncall(uint64_t fn, const uint64_t* args)
     if(cpu < 0)
     {
         int found = find_current_tss_cpu();
-        // int9 enters ring 0 without swapgs, so kernel code runs on the user GS base.
-        if(found < 0 || set_user_gsbase(offsets.pcpu_array + (uint64_t)found * R0GDB_PCPU_STRIDE_7_PLUS))
+        if(found < 0)
             return 0;
         cpu = found;
     }
     uint64_t rsp0 = 0;
     if(copyout(&rsp0, offsets.tss_array + (uint64_t)cpu * 0x68 + 4, sizeof(rsp0)) != sizeof(rsp0) || !rsp0)
+        return 0;
+    uint64_t saved_gsbase = 0;
+    int have_saved_gs = 0;
+    // int9 enters ring 0 without swapgs, so kernel code runs on the user GS base.
+    if(set_user_gsbase_swap(offsets.pcpu_array + (uint64_t)cpu * R0GDB_PCPU_STRIDE_7_PLUS,
+                            &saved_gsbase, &have_saved_gs))
         return 0;
     struct regs regs = {0};
     regs.rip = fn;
@@ -411,6 +421,8 @@ static uint64_t rop_kfncall(uint64_t fn, const uint64_t* args)
     regs.r8 = args[4];
     regs.r9 = args[5];
     run_in_kernel_rop(&regs, ((rsp0 - 0x2000) & ~0xfull) | 8);
+    if(have_saved_gs)
+        (void)restore_user_gsbase(saved_gsbase);
     return regs.rax;
 }
 
@@ -552,9 +564,9 @@ static int r0gdb_trace(size_t trace_size)
     {
         if(r0gdb_setup())
             goto fail_trace_setup;
-        klog_printf("kstuff-ng: DIAG TRC_SETUP_OK calling first run_in_kernel (wrmsr MSR_SF_MASK)\n"); diag_settle(150000);
+        LOAD_LOG("kstuff-ng: DIAG TRC_SETUP_OK calling first run_in_kernel (wrmsr MSR_SF_MASK)\n"); diag_settle(150000);
         r0gdb_wrmsr(0xc0000084, r0gdb_rdmsr(0xc0000084) & -0x101);
-        klog_printf("kstuff-ng: DIAG TRC_MSR_OK run_in_kernel works\n"); diag_settle(150000);
+        LOAD_LOG("kstuff-ng: DIAG TRC_MSR_OK run_in_kernel works\n"); diag_settle(150000);
         char* stack = mmap(0, 16384, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
         if(stack == MAP_FAILED)
             goto fail_trace_setup;
@@ -720,7 +732,6 @@ uint64_t r0gdb_kfncall(uint64_t fn, ...)
     fncall_fn = fn;
     if(r0gdb_instrument(0))
         return 0;
-    klog_printf("kstuff-ng: DIAG KF_INSTR_OK instrument+trace returned; about to trace getpid\n"); diag_settle(150000);
     void(*p_getpid)(void) = WRAPPER(getpid);
     trace_prog = getpid_to_fncall;
     if(!sys_getpid)
@@ -740,17 +751,35 @@ uint64_t r0gdb_kmalloc(size_t sz)
     return r0gdb_kfncall(offsets.malloc, sz, offsets.M_something, 1 /* M_NOWAIT */);
 }
 
-static int set_user_gsbase(uint64_t base) 
+static __attribute__((noinline)) int set_user_gsbase_swap(uint64_t base, uint64_t* prev_out, int* have_prev_out)
 {
     // unlike sysarch(AMD64_SET_GSBASE), setcontext does not check if the base is below VM_MAXUSER_ADDRESS
     uint64_t data[0x4c0 / 8];
     volatile int resumed = 0;
+
+    if (have_prev_out)
+        *have_prev_out = 0;
 
     if (getcontext((void*)data))
         return -1;
 
     if (resumed)
         return 0;
+
+    if (prev_out)
+    {
+        if (data[0xd0 / 8] & 2)
+        {
+            *prev_out = data[0x488 / 8];
+            if (have_prev_out)
+                *have_prev_out = 1;
+        }
+        else if (sysarch(AMD64_GET_GSBASE, prev_out) == 0)
+        {
+            if (have_prev_out)
+                *have_prev_out = 1;
+        }
+    }
 
     resumed = 1;
     data[0xd0 / 8] |= 2;     // mc_flags |= _MC_HASBASES
@@ -760,6 +789,18 @@ static int set_user_gsbase(uint64_t base)
         return -1;
 
     __builtin_unreachable();
+}
+
+static int set_user_gsbase(uint64_t base)
+{
+    return set_user_gsbase_swap(base, 0, 0);
+}
+
+static int restore_user_gsbase(uint64_t base)
+{
+    if (base < 0x0000800000000000ull && sysarch(AMD64_SET_GSBASE, &base) == 0)
+        return 0;
+    return set_user_gsbase(base);
 }
 
 static uint64_t syscall_cfi_table_traced_sy_call = 0;
@@ -1017,7 +1058,10 @@ int r0gdb_init(void* ds, int a, int b, uintptr_t c, uintptr_t d)
      * kdata anchor.  They differ by 0x1010000.  Firmware 3.00+ uses the same
      * anchor on both sides.
      */
-    if((r0gdb_get_fw_version() >> 16) <= 0x270)
+    uint32_t ver = r0gdb_get_fw_version();
+    if(!ver)
+        return -1;
+    if((ver >> 16) <= 0x270)
         kdata_base -= 0x1010000;
     if(!set_offsets())
     {
@@ -1029,9 +1073,14 @@ int r0gdb_init(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 //kernel_get_fw_version from sb's sdk
 uint32_t r0gdb_get_fw_version(void)
 {
+    static uint32_t cached = 0;
+    if(cached)
+        return cached;
     int mib[2] = {1, 46};
-    unsigned long size = sizeof(mib);
     unsigned int version = 0;
-    sysctl(mib, 2, &version, &size, 0, 0);
+    size_t size = sizeof(version);
+    if(sysctl(mib, 2, &version, &size, 0, 0) != 0 || size < sizeof(version) || version == 0)
+        return 0;
+    cached = version;
     return version;
 }
