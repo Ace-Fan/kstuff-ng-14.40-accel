@@ -118,6 +118,41 @@ static void p3_relay(const char* fmt, ...)
 #endif
 }
 
+/* Diagnostic bridge so FPKG timing lines can be relayed / written to kstuff_p3.log. */
+void kstuff_p3_log(const char* fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if(n > 0)
+        p3_relay("%s", buf);
+}
+
+static void* p3_klog_thread(void* arg);
+#if KSTUFF_P3_FILE_LOG
+static void* p3_writer(void* arg);
+#endif
+
+static void p3_start_logging(void)
+{
+    static int started;
+    if(started)
+        return;
+    started = 1;
+#if KSTUFF_P3_FILE_LOG
+    pthread_t p3_writer_td;
+    int p3_writer_rc = pthread_create(&p3_writer_td, 0, p3_writer, 0);
+#else
+    int p3_writer_rc = -1;
+#endif
+    pthread_t p3_klog_td;
+    int p3_klog_rc = pthread_create(&p3_klog_td, 0, p3_klog_thread, 0);
+    p3_relay("kstuff-ng: DIAG P3 relay start (deny=%d noxo=%d file=%d writer=%d klog=%d)\n",
+             KSTUFF_FSELF_P3_DENY, KSTUFF_FSELF_P3_NOXO, KSTUFF_P3_FILE_LOG, p3_writer_rc, p3_klog_rc);
+}
+
 static void* p3_klog_thread(void* arg)
 {
     (void)arg;
@@ -281,6 +316,7 @@ int sceKernelSetProcessName(const char *name);
 
 int main(void)
 {
+    p3_start_logging();
     sceKernelSetProcessName("kstuff.elf");
     load_stamp("start");
     payload_args_t* args = payload_get_args();
@@ -376,16 +412,6 @@ int main(void)
     uint64_t aslr_seen[3] = {0};
     int p3_first_fself = 1;
     uint64_t p3_trace_seen = 0;
-    pthread_t p3_klog_td;
-#if KSTUFF_P3_FILE_LOG
-    pthread_t p3_writer_td;
-    int p3_writer_rc = pthread_create(&p3_writer_td, 0, p3_writer, 0);
-#else
-    int p3_writer_rc = -1;
-#endif
-    int p3_klog_rc = pthread_create(&p3_klog_td, 0, p3_klog_thread, 0);
-    p3_relay("kstuff-ng: DIAG P3 relay start (deny=%d noxo=%d file=%d writer=%d klog=%d)\n",
-             KSTUFF_FSELF_P3_DENY, KSTUFF_FSELF_P3_NOXO, KSTUFF_P3_FILE_LOG, p3_writer_rc, p3_klog_rc);
     // 100 ms idle; 10 ms for 2 s after any trace event, so an FSELF launch is logged before a panic can take the console down.
     enum { P3_POLL_US = 100000, P3_FAST_POLL_US = 10000, P3_FAST_MS = 2000, P3_FULL_PASS_MS = 1000 };
     uint64_t p3_last_full_ms = 0;

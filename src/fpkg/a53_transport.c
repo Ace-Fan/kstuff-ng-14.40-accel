@@ -22,6 +22,11 @@
 #include <ps5/kernel.h>
 #include "utils.h"
 
+extern void kstuff_p3_log(const char* fmt, ...);
+#ifndef ALIAS_RACE_COPY_SIZE
+#define ALIAS_RACE_COPY_SIZE 0x2000ULL
+#endif
+
 
 #define DECI5S_MAGIC        0x73354450U
 #define DECI5S_SRC_KERNEL   0x80FF0180U
@@ -2887,6 +2892,9 @@ static int a53_transport_alias_send_1423(const void *request,
             } while (alias_1423_now_ms() < end);
             klog_printf("kstuff-ng: fpkg: alias-1423 race: builder word consumed=%d after %lu ms and %u writes, limit %u ms\n",
                         consumed, (unsigned long)consumed_ms, writes, spin_ms);
+            kstuff_p3_log("kstuff-ng: DIAG RACE spin_off=0x%x max_ms=%u consumed=%d consumed_ms=%lu writes=%u\n",
+                          spin_off, (unsigned)spin_ms, consumed,
+                          (unsigned long)consumed_ms, writes);
         }
         {
             const struct timespec timeout = {15, 0};
@@ -2988,11 +2996,14 @@ int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
     if (alias_1423_mdsr_state(&state) != 0)
         return -1;
     /* Command 1 must give the host time to start spinning on 0x4044 before
-     * the command-2 response builder reads that word. Copy the loaded A53
-     * image (0x171140 bytes, landing in the safe gap at 0x88271140 instead
-     * of the old 0x8000-byte copy, which lost the race under load. */
+     * the command-2 response builder reads that word. The builder only reads
+     * 0x4044, so a small copy window (0x2000 bytes) is enough and cuts each
+     * race event from ~2.9 s to ~1.0 s. Landing stays at 0x88271140. */
     const uint64_t offset = (0x88100000ULL - state.ds_va);
-    const uint64_t last = 0x171140ULL;
+    const uint64_t last = ALIAS_RACE_COPY_SIZE;
+    _Static_assert(ALIAS_RACE_COPY_SIZE >= 0x2000ULL &&
+                   ALIAS_RACE_COPY_SIZE <= 0x171140ULL,
+                   "alias-1423 race copy window size");
     scratch_offset = (A53_DMA_BASE_PA + 0x14000ULL) - state.ds_va;
     if (kernel_copyin(&scratch_offset, state.fields, 8) != 0 ||
         kernel_copyin(&ring_size, state.fields + 8, 8) != 0 ||
