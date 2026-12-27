@@ -15,6 +15,12 @@ CFLAGS += -MMD -MP
 KSTUFF_KELF_NO_TF ?= 1
 FPKG_FW_14_PLUS ?= $(KSTUFF_KELF_NO_TF)
 FPKG_RESUME_TIMEOUT_US ?= 60000000
+# 14.xx alias-L2 race speed knobs (same values validated on 14.40 by the accel
+# fork): leave the race spin shortly after the coredump event becomes readable,
+# and shrink the command-1 copy window from 0x171140 to 0x2000 bytes.
+ALIAS_RACE_GRACE_MS ?= 10
+ALIAS_RACE_COPY_SIZE ?= 0x2000
+KSTUFF_SKIP_RACE_VERIFY ?= 0
 KSTUFF_OBS ?= 0
 KSTUFF_RIK_PROBE ?= 0
 KSTUFF_DIAG_SKIP_SHELLCORE ?= 0
@@ -48,7 +54,7 @@ $(error KSTUFF_KLOGK requires KSTUFF_KELF_NO_TF=1)
 endif
 endif
 KSTUFF_FSELF_P3_NOXO ?= 1
-CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE)
+CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DALIAS_RACE_GRACE_MS=$(ALIAS_RACE_GRACE_MS) -DALIAS_RACE_COPY_SIZE=$(ALIAS_RACE_COPY_SIZE) -DKSTUFF_SKIP_RACE_VERIFY=$(KSTUFF_SKIP_RACE_VERIFY) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE)
 CPPFLAGS += -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW)
 ifneq ($(KSTUFF_KELF_NO_TF),0)
 KELF_ASFLAGS := -DKELF_NO_TF
@@ -72,8 +78,8 @@ FORCE:
 
 $(BUILD_CONFIG): FORCE
 	@set -e; tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
-	printf 'KSTUFF_OBS=%s\nFPKG_FW_14_PLUS=%s\nFPKG_RESUME_TIMEOUT_US=%s\nCFLAGS=%s\nCPPFLAGS=%s\nUELF_OPT=%s\nUELF_ARCH=%s\n' \
-		"$(KSTUFF_OBS)" "$(FPKG_FW_14_PLUS)" "$(FPKG_RESUME_TIMEOUT_US)" "$(CFLAGS)" "$(CPPFLAGS)" "$(UELF_OPT)" "$(UELF_ARCH)" > "$$tmp"; \
+	printf 'KSTUFF_OBS=%s\nFPKG_FW_14_PLUS=%s\nFPKG_RESUME_TIMEOUT_US=%s\nALIAS_RACE_GRACE_MS=%s\nALIAS_RACE_COPY_SIZE=%s\nKSTUFF_SKIP_RACE_VERIFY=%s\nCFLAGS=%s\nCPPFLAGS=%s\nUELF_OPT=%s\nUELF_ARCH=%s\n' \
+		"$(KSTUFF_OBS)" "$(FPKG_FW_14_PLUS)" "$(FPKG_RESUME_TIMEOUT_US)" "$(ALIAS_RACE_GRACE_MS)" "$(ALIAS_RACE_COPY_SIZE)" "$(KSTUFF_SKIP_RACE_VERIFY)" "$(CFLAGS)" "$(CPPFLAGS)" "$(UELF_OPT)" "$(UELF_ARCH)" > "$$tmp"; \
 	if ! cmp -s "$$tmp" "$@"; then mv -f "$$tmp" "$@"; fi
  
 SRC := $(shell find src -name '*.c' -not -path 'src/uelf/*')
@@ -94,6 +100,7 @@ FPKG_ALIAS_OBJ := $(FPKG_BUILD)/fpkg_alias_embed.o
 YASM   ?= yasm
 NASM   ?= nasm
 HOSTCC ?= gcc
+KELF_LD ?= $(HOSTCC)
 HOSTAR    ?= ar
 HOSTSTRIP ?= strip
 
@@ -116,12 +123,14 @@ all: kstuff.elf
 kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) Makefile
 	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(LDLIBS) -Wl,-s
 
-%.o: %.c $(BUILD_CONFIG)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
-
 CORE_CFLAGS := $(CFLAGS) -O0 -fno-stack-protector -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
+# Keep the src/core rule before the generic %.o rule: GNU make 3.81 (macOS)
+# picks the first matching pattern rule, and core_main must build with
+# CORE_CFLAGS (-O0), not the default -Os.
 src/core/%.o: src/core/%.c $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CORE_CFLAGS) -Wno-unused-function -Wno-unused-variable -Wno-parentheses -Wno-format -Wno-string-plus-int -c -o $@ $<
+%.o: %.c $(BUILD_CONFIG)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 src/structs.inc: src/structs-ps5.inc
 	cp $< $@
 
@@ -129,7 +138,7 @@ src/kelf.o: src/kelf.asm src/kelf_notf.inc src/structs.inc $(BUILD_CONFIG)
 	$(YASM) -f elf64 -g dwarf2 $(KELF_ASFLAGS) $< -o $@
 
 src/kelf: src/kelf.o
-	$(HOSTCC) -nostdlib -shared $< -o $@
+	$(KELF_LD) -nostdlib -shared $< -o $@
 
 src/blob_embed.o: src/blob_embed.c src/kelf src/uelf/uelf.bin $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
