@@ -677,6 +677,9 @@ struct shellcore_patch
     uint64_t offset;
     char* data;
     size_t sz;
+    // Optional original bytes: skip the site unless the firmware matches.
+    char* expected;
+    size_t expected_sz;
 };
 
 /*
@@ -767,7 +770,11 @@ static void relocate_shellcore_patches(struct shellcore_patch* patches, size_t n
     static uint64_t start_nonreloc = (uint64_t)_start;
     uint64_t start = (uint64_t)_start;
     for(size_t i = 0; i < n_patches; i++)
+    {
         patches[i].data += start - start_nonreloc;
+        if(patches[i].expected)
+            patches[i].expected += start - start_nonreloc;
+    }
 }
 
 bool if_exists(const char *path) {
@@ -1756,6 +1763,24 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
 
     for(size_t i = 0; i < n_patches; i++)
     {
+        if(patches[i].expected)
+        {
+            unsigned char original[16];
+            if(patches[i].expected_sz > sizeof(original)
+            || lock_shellcore_range(pid, shellcore_base + patches[i].offset,
+                                    patches[i].expected_sz, &locked)
+            || phys_copyout(original, shellcore_base + patches[i].offset,
+                            patches[i].expected_sz, dmap, cr3))
+                return -1;
+            if(!shellcore_bytes_equal(original,
+                                      (const unsigned char*)patches[i].expected,
+                                      patches[i].expected_sz))
+            {
+                klog_printf("kstuff-ng: ShellCore patch %lu off=0x%lx skipped: original bytes differ\n",
+                    (unsigned long)i, (unsigned long)patches[i].offset);
+                continue;
+            }
+        }
         if(lock_shellcore_range(pid, shellcore_base + patches[i].offset,
                                 patches[i].sz, &locked))
             return -1;
@@ -2600,6 +2625,19 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     kmemcpy((char*)(IDT+16*2), (char*)&iret, 2);
     kmemcpy((char*)(IDT+16*2+6), (char*)&iret+2, 6);
 
+    // Arm every CPU's TSS IST stacks before repointing the global IDT gates.
+    // Otherwise a fault on another CPU can enter KELF while its TSS still
+    // holds the previous stack, panicking on a busy console.
+    for(int cpu = 0; cpu < NCPUS; cpu++)
+    {
+        uint64_t entry = kelf_entries[cpu];
+        kmemcpy((char*)TSS(cpu)+28+INT13_IST_INDEX*8, (char*)entry+8, 8);
+        kmemcpy((char*)TSS(cpu)+28+INT1_IST_INDEX*8, (char*)entry+24, 8);
+#ifdef USE_INT3_SYSCALL_HOOK
+        kmemcpy((char*)TSS(cpu)+28+INT3_IST_INDEX*8, (char*)entry+40, 8);
+#endif
+    }
+
     uint64_t entry0 = kelf_entries[0];
     kmemcpy((char*)IDT+16*13, (char*)entry0, 2);
     kmemcpy((char*)IDT+16*13+6, (char*)entry0+2, 6);
@@ -2613,16 +2651,6 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     kmemcpy((char*)IDT+16*3+6, (char*)entry0+34, 6);
     kmemcpy((char*)IDT+16*3+4, &(uint8_t){INT3_IST_INDEX}, 1);
 #endif
-
-    for(int cpu = 0; cpu < NCPUS; cpu++)
-    {
-        uint64_t entry = kelf_entries[cpu];
-        kmemcpy((char*)TSS(cpu)+28+INT13_IST_INDEX*8, (char*)entry+8, 8);
-        kmemcpy((char*)TSS(cpu)+28+INT1_IST_INDEX*8, (char*)entry+24, 8);
-#ifdef USE_INT3_SYSCALL_HOOK
-        kmemcpy((char*)TSS(cpu)+28+INT3_IST_INDEX*8, (char*)entry+40, 8);
-#endif
-    }
 
     klog_printf("kstuff-ng: DIAG H9 IDT/TSS hooks installed (int1/int13%s)\n",
 #ifdef USE_INT3_SYSCALL_HOOK
