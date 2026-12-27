@@ -3202,9 +3202,9 @@ static uint64_t fpkg_p2_emulate_verify_image(uint64_t* regs)
     || copy_u64_to_kernel(frame + FPKG_P2_PACKED_KEYS, packed_keys))
     {
         if(fake_xts >= 0)
-            unregister_fake_key(fake_xts);
+            unregister_fake_key(fake_xts, HANDLE_TO_GEN(xts_handle));
         if(fake_cmac >= 0)
-            unregister_fake_key(fake_cmac);
+            unregister_fake_key(fake_cmac, HANDLE_TO_GEN(cmac_handle));
         (void)rollback_current_fpkg_plaintext_key_pair(latch_td);
         return FPKG_P2_FAIL_COPY;
     }
