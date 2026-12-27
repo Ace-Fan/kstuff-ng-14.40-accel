@@ -1,31 +1,29 @@
 <p align="center">
-  <img src=".github/assets/kstuff-ng.svg" alt="kstuff-ng-p2k - PlayStation 5 payload" width="100%">
+  <img src=".github/assets/kstuff-ng.svg" alt="kstuff-ng - PlayStation 5 payload" width="100%">
 </p>
 
 <p align="center">
-  <a href="https://github.com/Pharaoh2k/kstuff-ng-p2k"><img src="https://img.shields.io/badge/fork-kstuff--ng--p2k-a78bfa?style=for-the-badge&labelColor=171b2b" alt="Pharaoh2k fork: kstuff-ng-p2k"></a>
-  <a href="#compatibility"><img src="https://img.shields.io/badge/PS5-1.00_to_13.60-67e8f9?style=for-the-badge&labelColor=171b2b" alt="PS5 firmware 1.00 to 13.60 - see compatibility"></a>
-  <a href="https://github.com/Pharaoh2k/kstuff-ng-p2k/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-c4b5fd?style=for-the-badge&labelColor=171b2b" alt="GPL-3.0 license"></a>
+  <a href="https://github.com/EchoStretch/kstuff-ng/releases/latest"><img src="https://img.shields.io/github/v/release/EchoStretch/kstuff-ng?style=for-the-badge&color=a78bfa&labelColor=171b2b" alt="Latest kstuff-ng release"></a>
+  <a href="#compatibility"><img src="https://img.shields.io/badge/PS5-1.00_to_14.42-67e8f9?style=for-the-badge&labelColor=171b2b" alt="PS5 firmware 1.00 to 14.42 - see compatibility"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-c4b5fd?style=for-the-badge&labelColor=171b2b" alt="GPL-3.0 license"></a>
 </p>
 
 <p align="center">
   <strong>FPKG support. FSELF loading. Integrated rest-mode handling.</strong><br>
-  The Pharaoh2k fork of kstuff-ng, built on the work of EchoStretch, sleirsgoevy, and the community.
+  Next-generation PS5 kstuff by EchoStretch and the community, built on sleirsgoevy's original kstuff.
 </p>
 
 <p align="center">
-  <a href="https://github.com/Pharaoh2k/kstuff-ng-p2k/releases/latest"><strong>Download</strong></a> &nbsp; / &nbsp;
+  <a href="https://github.com/EchoStretch/kstuff-ng/releases/latest"><strong>Download</strong></a> &nbsp; / &nbsp;
   <a href="#getting-started">Getting started</a> &nbsp; / &nbsp;
   <a href="#compatibility">Compatibility</a> &nbsp; / &nbsp;
   <a href="#building-from-source">Build</a> &nbsp; / &nbsp;
-  <a href="https://github.com/Pharaoh2k/kstuff-ng-p2k/issues">Report an issue</a>
+  <a href="https://github.com/EchoStretch/kstuff-ng/issues">Report an issue</a>
 </p>
 
 ---
 
-**[kstuff-ng-p2k](https://github.com/Pharaoh2k/kstuff-ng-p2k)** is a fork of **[EchoStretch/kstuff-ng](https://github.com/EchoStretch/kstuff-ng)**, built on **[sleirsgoevy's original kstuff](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb)** in the `bd-jb` branch of `ps4jb-payloads`.
-
-The core documentation below describes the shared upstream **v1.05** baseline. Fork builds have their own release tags and changes, documented in the [fork release notes](https://github.com/Pharaoh2k/kstuff-ng-p2k/releases).
+**[kstuff-ng](https://github.com/EchoStretch/kstuff-ng)** is the next-generation PlayStation 5 kstuff payload, built on **[sleirsgoevy's original kstuff](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb)** in the `bd-jb` branch of `ps4jb-payloads`. See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for published builds and release notes.
 
 ## What it does
 
@@ -45,7 +43,7 @@ kstuff-ng provides kernel and shell patches for **fake packages (FPKGs)** and **
 ## Getting started
 
 1. **Check compatibility.** Confirm your console firmware and loader are suitable for the release you intend to use.
-2. **Download the payload.** Get the ELF attached to a [fork release](https://github.com/Pharaoh2k/kstuff-ng-p2k/releases/latest), for example **`kstuff-ng-p2k-1.04.6.elf`**. Its SHA-256 is published in the release notes. For the upstream build, use [EchoStretch's releases](https://github.com/EchoStretch/kstuff-ng/releases), which provide **`kstuff.elf`** and **`kstuff.elf.sha256`**.
+2. **Download the payload for your firmware** from the [latest release](https://github.com/EchoStretch/kstuff-ng/releases/latest): **`kstuff.elf`** for 13.60 and below, or **`kstuff-14xx.elf`** for 14.xx. Each has a matching `.sha256` file.
 3. **Load the payload.** Use your existing exploit's compatible ELF-loading workflow to launch the downloaded ELF.
 4. **Wait for FPKG readiness.** Allow patch installation to finish before launching an FPKG. The success notification begins with **`FPKG patch installed successfully`** and can include the successful attempt numbers.
 
@@ -53,7 +51,7 @@ The welcome notification appears earlier in initialization. For FPKG use, wait f
 
 ### Recommended payload order
 
-The [v1.05 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.05) recommend this order for loading speed when using these payloads:
+The [v1.06 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.06) recommend this order for loading speed when using these payloads:
 
 ```text
 kstuff-ng  ->  shadowmountplus  ->  nanodns  ->  ftpsrv
@@ -64,50 +62,83 @@ This is a startup-order recommendation for that combination, not a list of build
 <details>
 <summary><strong>Verify your download on Windows</strong></summary>
 
-Open PowerShell in the folder containing your download. For the v1.04-p2k.6 fork release:
+Open PowerShell in the folder containing your download:
 
 ```powershell
-(Get-FileHash .\kstuff-ng-p2k-1.04.6.elf -Algorithm SHA256).Hash
+(Get-FileHash .\kstuff.elf -Algorithm SHA256).Hash
 ```
 
-Compare the calculated hash with the SHA-256 in that release's notes. Use the actual filename if you downloaded another version. Letter case does not matter. For an upstream download, compare the hash of `kstuff.elf` with the first field in its accompanying `kstuff.elf.sha256` file.
+Compare the calculated hash with the first field in the accompanying `kstuff.elf.sha256` file from the same release. Letter case does not matter.
 
 </details>
 
 ## Compatibility
 
-The **upstream v1.05 release declares firmware support from 1.00 to 13.60**. DevKit and TestKit support was added in upstream v1.02. Compatibility still depends on the exact firmware, console type, and available exploit/loader. Consult the selected fork release's notes for build-specific changes and reported testing.
+The **v1.06 release declares firmware support from 1.00 to 14.42**, split across two payloads. DevKit and TestKit support was added in v1.02. Compatibility still depends on the exact firmware, console type, and available exploit/loader. Consult the selected release's notes for build-specific changes and reported testing.
 
 | Scope | Status |
 | :--- | :--- |
-| **Release firmware range** | 1.00 to 13.60, as stated in the release notes. |
+| **Release firmware range** | 1.00 to 14.42, as stated in the release notes. |
 | **Console types** | Retail, DevKit, and TestKit paths are present. |
 | **Retail 1.05, 1.10, 1.11, 1.13** | The current source disables the FPKG/resume manager on these versions because their retail ShellCore hook sites are absent. Core firmware recognition alone does not imply FPKG availability. |
-| **14.xx** | Outside the declared release range. Standard builds cap FPKG support at 13.60 even though newer core offsets exist. |
+| **14.xx** | 14.00, 14.10, 14.20, 14.22, 14.23, 14.40 and 14.42. Needs its own payload, `kstuff-14xx.elf`. `kstuff.elf` is for 13.60 and below; neither file works in place of the other. 14.00 and 14.10 have had the most testing. |
 
 <details>
 <summary><strong>Developer note: the optional 14.xx build switch</strong></summary>
 
-The Makefile exposes `FPKG_FW_14_PLUS=1`. This raises the FPKG policy ceiling to **14.10**, rather than enabling every 14.xx version. It is disabled by default and is not a claim of released or console-tested compatibility. See the [firmware policy](https://github.com/Pharaoh2k/kstuff-ng-p2k/blob/main/include/fpkg-firmware-policy.h) and [firmware profiles](https://github.com/Pharaoh2k/kstuff-ng-p2k/blob/main/include/fpkg-firmware-profile.h).
+The Makefile exposes `FPKG_FW_14_PLUS`. It enables the FPKG policy/profile tables for the 14.xx versions listed above rather than every 14.xx version, and is on by default. The 14.20 and 14.22 rows use the 14.23 MSGBUF/A53 handler placement and the alias-L2 bootstrap, and the A53 addresses are re-verified against the live dispatch table at install time. The 14.22 kernel addresses are checked against the 14.22 kernel image, but 14.22 has not been hardware-verified. See the [firmware policy](include/fpkg-firmware-policy.h) and [firmware profiles](include/fpkg-firmware-profile.h).
 
 </details>
 
-## Upstream v1.05 highlights
+### 14.xx no-TF build
 
-The [release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.05) report:
+On 14.xx the hypervisor does not return a kernel-mode `#DB`, so the normal
+debug-register / single-step paths cannot complete. 14.xx uses a no-TF
+KELF/UELF path instead. It is the default, so a plain `make -j"$(nproc)"` builds a payload for 14.xx only:
 
-- Reduced background CPU overhead during normal system use and game launches through ShellCore NPDRM ioctl pre-filtering and per-CPU firmware profile caching (verified on FW 4.03 and 13.60).
-- A fix for a rare CPU hang that could occur when a thread entered UELF with a pending floating-point exception.
-- Rest-mode improvements for standby resume handling and rollback of suspend hooks if sleep preparation fails.
-- Hardening across PS5 FPKG patching, plaintext mounting, fake-key handling, and FSELF verification.
-- ShellUI hook safety fixes and reduced idle background polling when ShellUI is already patched.
-- Fixes for internal syscall lookup, debug-register cleanup, diagnostic snapshot bounds checks, and incremental build dependencies.
+- `KSTUFF_KELF_NO_TF=1` builds the KELF trap/CR0 path using `savectx`/`resumectx`
+  and ret-terminated gadgets instead of TF single-step.
+- `FPKG_FW_14_PLUS=1` enables the 14.xx FPKG policy/profile tables.
+- `KSTUFF_FPKG_P2=1` enables the no-TF FPKG `verifyImage` path via `SblPfs:sx`
+  lock-owner poisoning and return hijack; it requires `KSTUFF_KELF_NO_TF=1`.
+- `KSTUFF_FSELF_P3=1` enables no-TF FSELF (fake-signed executables) via `auth sm sx`
+  lock-owner poisoning; `KSTUFF_FSELF_P3_NOXO=1` keeps fake-signed modules off the
+  execute-only load path.
+- No-TF npdrm: the ShellCore `ioctl` hook emulates the npdrm verify/decrypt
+  commands (`0xC0204E0D`/`0E`/`16`) for debug RIFs at the syscall entry, since
+  the debug-register mailbox hook cannot be armed on 14.xx. It forces the fake
+  license's `endTimestamp` to `INT64_MAX` so an expired entitlement no longer
+  shadows it, and falls through to the native ioctl for any other RIF. This is
+  automatic under `KSTUFF_KELF_NO_TF`; no separate flag.
+- `KSTUFF_KLOGK` (on whenever P2 or P3 is) writes `kstuff-k:` event lines into the kernel log.
 
-See the [upstream release history](https://github.com/EchoStretch/kstuff-ng/releases) for earlier changes and the [fork releases](https://github.com/Pharaoh2k/kstuff-ng-p2k/releases) for p2k build changes and downloads.
+To build for 13.60 and below, turn no-TF off; the other 14.xx switches follow it:
+
+```sh
+make clean
+make -j"$(nproc)" KSTUFF_KELF_NO_TF=0
+```
+
+No-TF mode replaces the hardware debug-register hooks with lock-owner poisoning
+and syscall-entry emulation. The crypto `#GP` hooks are still armed, via the
+ret-terminated CR0 chain. PS4 and PS5 FPKGs have been launched, closed and
+resumed from rest mode on a retail 14.00 console.
+
+## v1.06 highlights
+
+The [v1.06 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.06) report:
+
+- Support for 14.00 to 14.42 in a separate payload, `kstuff-14xx.elf`, covering PS4 and PS5 FPKGs, FSELFs and licensed games.
+- Waking from rest mode on 14.xx with a game or FPKG left open.
+- A fix for 14.xx console hangs when a game's unmount bypassed the usual key cleanup.
+- Trophy errors no longer stop games from launching on 14.xx, and expired licenses no longer block launches there, except on 14.20 and 14.22.
+- A fix for the PS5 PKG Installer patch address on 11.40 retail.
+
+See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for earlier changes and downloads.
 
 ## Building from source
 
-The repository's [build workflow](https://github.com/Pharaoh2k/kstuff-ng-p2k/blob/main/.github/workflows/build.yml) is the reference build recipe. It uses **Ubuntu 24.04**, the **PS5 Payload SDK**, **SQLite 3.46.1 compiled for PS5**, and the pinned crypto submodules.
+The repository's [build workflow](.github/workflows/build.yml) is the reference build recipe. It uses **Ubuntu 24.04**, the **PS5 Payload SDK**, **SQLite 3.46.1 compiled for PS5**, and the pinned crypto submodules.
 
 ### Prepare the toolchain
 
@@ -119,19 +150,29 @@ sudo apt-get install -y --no-install-recommends \
   build-essential binutils clang-18 lld-18 llvm-18 nasm yasm unzip
 ```
 
-Download and extract `ps5-payload-sdk.zip` from the [PS5 Payload SDK releases](https://github.com/ps5-payload-dev/sdk/releases). Set `PS5_PAYLOAD_SDK` to the extracted SDK directory. Follow the workflow's **Build SQLite 3.46.1 for PS5** step to install `sqlite3.h` and the PS5 `libsqlite3.a` into that SDK before building.
+Build the [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk) from the commit pinned as `SDK_COMMIT` in the [build workflow](.github/workflows/build.yml). The latest SDK release (v0.50) lacks support for firmware 14.23 and later:
+
+```sh
+export PATH="/usr/lib/llvm-18/bin:$PATH"
+export PS5_PAYLOAD_SDK="$HOME/ps5-payload-sdk"
+git clone https://github.com/ps5-payload-dev/sdk.git ps5-payload-sdk-src
+git -C ps5-payload-sdk-src checkout --detach <SDK_COMMIT>
+make -C ps5-payload-sdk-src DESTDIR="$PS5_PAYLOAD_SDK" -j"$(nproc)" install
+```
+
+Then follow the workflow's **Build SQLite 3.46.1 for PS5** step to install `sqlite3.h` and the PS5 `libsqlite3.a` into that SDK before building.
 
 ### Clone and build
 
 With the SDK and SQLite prepared:
 
 ```sh
-git clone --recurse-submodules https://github.com/Pharaoh2k/kstuff-ng-p2k.git
-cd kstuff-ng-p2k
+git clone --recurse-submodules https://github.com/EchoStretch/kstuff-ng.git
+cd kstuff-ng
 make -j"$(nproc)"
 ```
 
-The output is **`kstuff.elf`** in the repository root. To build a specific fork release, check out its tag, such as `v1.04-p2k.6`, and run `git submodule update --init --recursive` before `make`. The `v1.05` tag selects the upstream baseline. Select a release tag explicitly when reproducing a published fork build; the default branch can differ from that release.
+The output is **`kstuff.elf`** in the repository root, built for 14.xx unless you turn no-TF off as shown above. To reproduce a specific published release, check out its tag (such as `v1.06`) and run `git submodule update --init --recursive` before `make`.
 
 <details>
 <summary><strong>Build options and maintenance</strong></summary>
@@ -140,7 +181,13 @@ The output is **`kstuff.elf`** in the repository root. To build a specific fork 
 | :--- | :--- | :--- |
 | `PS5_PAYLOAD_SDK` | Set to your SDK installation | Selects the PS5 toolchain and target headers/libraries. |
 | `KSTUFF_OBS` | `0` | Set to `1` to compile additional observation counters. |
-| `FPKG_FW_14_PLUS` | `0` | Enables the optional FPKG policy described above. |
+| `KSTUFF_DIAG_SLOW` | `0` | Set to `1` when chasing a load panic: pauses after each load marker so the log gets out. Adds about 7 seconds. |
+| `FPKG_FW_14_PLUS` | `1` | Enables the optional FPKG policy described above. |
+| `KSTUFF_KELF_NO_TF` | `1` | 14.xx no-TF trap path. |
+| `KSTUFF_FPKG_P2` | `1` | No-TF FPKG hooks (needs `KSTUFF_KELF_NO_TF=1`). |
+| `KSTUFF_FSELF_P3` | `1` | No-TF FSELF hooks (needs `KSTUFF_KELF_NO_TF=1`). |
+| `KSTUFF_FSELF_P3_NOXO` | `1` | Keeps fake-signed modules off the execute-only path. |
+| `FPKG_A53_LD` | SDK `clang -fuse-ld=lld -Wl,--image-base=0` | Linker for the A53 FPKG worker. |
 | `FPKG_RESUME_TIMEOUT_US` | `60000000` | Sets the compiled FPKG resume timeout in microseconds. |
 
 ```sh
@@ -168,7 +215,7 @@ The NG build uses the root Makefile. The older kstuff-lite build script and debu
 | **`app.db patch failed`** | Capture the SQLite error text along with the payload version and the preceding initialization logs. |
 | **Problems after rest mode** | Include whether the failure occurred during suspend, resume, or the next app launch, and attach the `kstuff-ng: fpkg-resume:` logs if available. |
 
-For [fork bug reports](https://github.com/Pharaoh2k/kstuff-ng-p2k/issues), include the **release tag or commit**, **firmware**, **console type**, **exploit/loader**, **payload order**, reproducible steps, and relevant logs. Identify whether you used an upstream release, a p2k release, or a custom build, and list any changed build options.
+For [bug reports](https://github.com/EchoStretch/kstuff-ng/issues), include the **release tag or commit**, **firmware**, **console type**, **exploit/loader**, **payload order**, reproducible steps, and relevant logs. Identify whether you used a prebuilt release or a custom build, and list any changed build options.
 
 ## Credits
 
@@ -176,19 +223,19 @@ For [fork bug reports](https://github.com/Pharaoh2k/kstuff-ng-p2k/issues), inclu
 
 The NG release credits **[EchoStretch](https://github.com/EchoStretch)** for the new design, **[AsakuraFuuko](https://github.com/AsakuraFuuko)** for the FPKG method for firmware 12.00 to 13.60, and **[drakmor](https://github.com/drakmor)** for its integration and code cleanup.
 
-Thanks also to **[ArkSama](https://github.com/ArkSama)**, **[zecoxao](https://github.com/zecoxao)**, **[flatz](https://github.com/flatz)**, **[idlesauce](https://github.com/idlesauce)**, **[buzzer-re](https://github.com/buzzer-re)**, **[Al-Azif](https://github.com/Al-Azif)**, **[Pharaoh2k](https://github.com/Pharaoh2k)**, and everyone who has contributed code, testing, and fixes. See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for contribution details.
+Thanks also to **[Mart](https://github.com/mja00)**, **[ArkSama](https://github.com/ArkSama)**, **[zecoxao](https://github.com/zecoxao)**, **[flatz](https://github.com/flatz)**, **[idlesauce](https://github.com/idlesauce)**, **[buzzer-re](https://github.com/buzzer-re)**, **[Al-Azif](https://github.com/Al-Azif)**, **[Pharaoh2k](https://github.com/Pharaoh2k)**, and everyone who has contributed code, testing, and fixes. See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for contribution details.
 
 Related work: [kstuff-lite](https://github.com/EchoStretch/kstuff-lite). Crypto dependencies: [BearSSL](https://www.bearssl.org/) and [Intel ISA-L Crypto](https://github.com/intel/isa-l_crypto).
 
 ## License
 
-kstuff-ng-p2k includes the [GNU General Public License v3.0](https://github.com/Pharaoh2k/kstuff-ng-p2k/blob/main/LICENSE). Third-party components retain their respective licenses and notices.
+kstuff-ng is licensed under the [GNU General Public License v3.0](LICENSE). Third-party components retain their respective licenses and notices.
 
 ---
 
 <p align="center">
-  <a href="https://github.com/Pharaoh2k/kstuff-ng-p2k/releases/latest">Get kstuff-ng-p2k</a> &nbsp; / &nbsp;
-  <a href="https://github.com/Pharaoh2k/kstuff-ng-p2k">Browse the fork</a> &nbsp; / &nbsp;
-  <a href="https://github.com/EchoStretch/kstuff-ng">Upstream project</a> &nbsp; / &nbsp;
+  <a href="https://github.com/EchoStretch/kstuff-ng/releases/latest">Download latest</a> &nbsp; / &nbsp;
+  <a href="https://github.com/EchoStretch/kstuff-ng/releases">Release history</a> &nbsp; / &nbsp;
+  <a href="https://github.com/EchoStretch/kstuff-ng/issues">Report an issue</a> &nbsp; / &nbsp;
   <a href="https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb">Original kstuff</a>
 </p>
