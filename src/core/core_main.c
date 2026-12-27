@@ -2371,7 +2371,6 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 #endif
     klog_printf("kstuff-ng: DIAG fwver=0x%lx; entering CFI/int3-hook setup\n", (unsigned long)fwver);
     klog_printf("kstuff-ng: DIAG H1 past-fwver (pipe fix held)\n");
-    { extern void fpkg_manager_prewarm_a53(void); fpkg_manager_prewarm_a53(); }
     usleep(120000);
 
 #ifdef USE_INT3_SYSCALL_HOOK
@@ -3025,6 +3024,13 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     }
 #endif
 #endif
+    /* Warm up the A53 transport only after every core_main kernel R/W
+     * operation has finished. kernel_copyout is process-global and not
+     * thread-safe: starting the prewarm thread earlier raced H2/S3-S6 and
+     * occasionally wedged both threads (console booted, kstuff loaded, but
+     * the FPKG install never completed and games could not open). */
+    { extern void fpkg_manager_prewarm_a53(void); extern void fpkg_manager_wait_prewarm(void);
+      fpkg_manager_prewarm_a53(); fpkg_manager_wait_prewarm(); }
     notify("Welcome To ElKerninoStuff 0.1.5\nPlayStation 5 FW: %x.%02x (%s)\nHistorical kstuff-ng creators & maintainers: EchoStretch, Drakmor, Pharaoh2k, ArkSama, Fuuko\nMaintained by Fenix46 and BreadJS",
            (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
     return 0;

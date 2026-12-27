@@ -11,15 +11,40 @@ it down to **~9.8 s (stable)** or **~8.7 s (turbo)** with all runtime features
 Both builds also serialize pldmgr autoload via elfldr-hold so other payloads can no longer
 crash during the arming window, with **no `!delay` item needed** in `autoload.txt`.
 
-## Variants (v0.1.7)
+## Variants (v0.1.8)
 
 | Variant | Binary | SHA-256 | entry → popup | install `total_ms` | Notes |
 |---|---|---|---|---|---|
-| **Stable** (T49, recommended) | `dist/kstuff-ng-14.40-stable-T49.elf` | `6b66a11afab90a4f7befd07c65efa6ab1c171cc0b76b45fccc7bd7159b8330ef` | **~9.7 s** | 6661–6683 ms | Full readback verification of all four raced PTEs/descriptors + up to 3 retries, plus elfldr-hold (`EXTRA=0`). **Hardware-verified**: standby 15 s → wake (~12 s including full reinstall) → FPKG game keeps playing normally. |
-| **Turbo** (T50) | `dist/kstuff-ng-14.40-turbo-T50.elf` | `290c15046b565c5c553c4f376877010065ad2a7b56bfd551bccd1f72d3181286` | **~8.7 s** | ~5525 ms | Same wake/rest-mode fixes as stable; skips the ~1.14 s merged readback and trusts the worker reply. Not yet re-tested on hardware at release time. If a race ever misses, the load may hang/crash; reboot and use the stable build. |
+| **Stable** (test53, recommended) | `dist/kstuff-ng-14.40-stable-test53.elf` | `3b29760f0dc86d1b244aa67ecf11f10605552024fa3c85c0070de5fd8eb33a5c` | **~10 s** | ~8.3 s incl. serialized prewarm | Full readback verification of all four raced PTEs/descriptors + up to 3 retries, elfldr-hold (`EXTRA=0`), prewarm serialized after `core_main` kernel R/W, wake watchdog. **Wake path identical to hardware-verified test49** (15 s standby → wake ~12 s → FPKG game keeps playing). |
+| **Turbo** (test53) | `dist/kstuff-ng-14.40-turbo-test53.elf` | `ce27906087cba9268038fd6ca93ccfd4a1444be37096ad8660aadac700d8e014` | **~9 s** (est.) | ~7 s (est.) | Same wake/rest-mode fixes as stable; skips the ~1.14 s merged readback and trusts the worker reply. Not yet re-tested on hardware at release time. If a race ever misses, the load may hang/crash; reboot and use the stable build. |
 
 Both variants are built from this tree: `KSTUFF_SKIP_RACE_VERIFY=0` → stable, `=1` → turbo,
 with `KSTUFF_ELFLDR_HOLD=1 KSTUFF_ELFLDR_HOLD_EXTRA_MS=0`.
+
+## v0.1.8: boot-install hang fix and wake diagnostics
+
+### Symptom fixed
+- **Intermittent**: kstuff banner loads, but FPKG games will not open / the patch install
+  stalls until a forced reboot.
+
+### Root cause and fixes
+1. **A53 prewarm no longer races `core_main` kernel R/W** (test51,
+   `src/fpkg/fpkg_manager.c`, `src/core/core_main.c`): the prewarm thread used to start
+   early inside `core_main`, concurrently calling the non-thread-safe `kernel_copyout`
+   pipe while `core_main` was still using it — an occasional deadlock (P3 relay stuck at
+   `stage=p2`, installer holding `kstuff_krw_lock` waiting for prewarm forever). Prewarm
+   now starts at the end of `core_main` after all kernel R/W work, and is awaited
+   (`fpkg_manager_wait_prewarm()`, 8 s cap) so install runs strictly serialized.
+2. **Fixed `elapsed_ms` unsigned underflow in the prewarm waits** (test52): the old
+   `(t1.tv_nsec - t0.tv_nsec) / 1000000` turned a negative nanosecond difference into
+   ~1.8e19 ms, so the `core_main` wait exited on its first iteration (logged as
+   `elapsed_ms=18446744073082`) and never actually waited. Added a signed-borrow
+   `elapsed_ms_since()`; the installer's 3 s wait now also uses `CLOCK_MONOTONIC`.
+3. **Wake-progress watchdog** (test53): starts at `req-enter`; if the request is still not
+   confirmed/denied after 30 s it writes `wake-watchdog stall elapsed_ms=… req=… validation=… state=…`
+   to the fsync'd `/data/kstuff_wake_trace.log` and logs an `[!]` line to klog, repeating
+   every 30 s; cleared on confirmation/denial. Diagnostics only, no flow change.
+4. **Explicit prewarm timeout / fallback logs** (test53).
 
 ## v0.1.7: rest-mode wake fix (14.40)
 
@@ -102,10 +127,11 @@ deltas re-applied on top.
    (used `0x2000`, 8 KB instead of 1.5 MB) and `ALIAS_RACE_GRACE_MS` used as `10` ms
    instead of 300 ms. Race window shrinks from ~1.8 s to ~10 ms; a missed race is retried
    by the verification loop in the stable build.
-3. **`src/fpkg/fpkg_manager.c/.h`** — A53 transport is pre-warmed in a background thread
-   started during `core_main`, hiding the first `IOCTL_START` coredump (~1.07 s);
-   `install_msgbuf()` waits for/reuses it. Prewarm/prefetch are consumed once per boot
-   (not reused across suspend).
+3. **`src/fpkg/fpkg_manager.c/.h`** — A53 transport is pre-warmed at the end of `core_main`
+   (after all kernel R/W work) and awaited, hiding/absorbing the first `IOCTL_START` coredump
+   (~1.08 s) + alias prefetch (~1.14 s); `install_msgbuf()` reuses it. Prewarm/prefetch are
+   consumed once per boot (not reused across suspend). The prewarm wait uses a signed
+   `elapsed_ms_since()` helper (fixes a ~1.8e19 ms underflow in v0.1.7 and earlier).
 4. **`src/fpkg/fpkg_msgbuf_backend.c`** — after transport warm-up the first pre-read
    window (`0x100008`, ~1.14 s) is prefetched into a heap buffer in the background and
    reused by `alias_install_1423()` (heap allocation keeps the ELF's last LOAD `memsz`
@@ -169,7 +195,9 @@ after the ELF starts instead of ~28–29 s.
   the race always succeeded on the first attempt (`events=1`, 0 retries), so
   `worker verified=74 publications=4`.
 - Rest-mode wake with retained mounts was hardware-verified on 14.40 with T49 (stable):
-  wake completes in ~12 s and the mounted FPKG game keeps working.
+  wake completes in ~12 s and the mounted FPKG game keeps working. test53 keeps the same
+  wake code path (differences are the prewarm serialization and elapsed_ms fix, plus watchdog
+  logging); test53 was not separately re-run through a standby cycle at release time.
 - Stable keeps full verification: a failed race retries, then returns
   `FPKG_PATCH_REBOOT_REQUIRED` (no crash, no bad mapping persists).
 - Turbo removes that check for 1.14 s. Prefer stable for daily use; comments/PRs welcome.

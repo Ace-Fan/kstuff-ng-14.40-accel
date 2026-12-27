@@ -114,6 +114,10 @@ struct power_monitor_state {
     enum fpkg_patch_reuse patch_reuse;
     int security_flag_restore_pending;
     unsigned deferred_resume_polls;
+    /* Wake-progress watchdog (diagnostics only, never changes flow). */
+    uint64_t wake_watch_start_ms;
+    uint64_t wake_watch_last_warn_ms;
+    int wake_watch_warned;
 };
 
 static struct power_monitor_state g_power_monitor = {
@@ -632,6 +636,7 @@ static void *a53_prewarm_thread(void *arg)
         .mixed_io = 0,
         .target = target,
     };
+    klog_printf("kstuff-ng: DIAG A53 prewarm start target=%d\n", (int)target);
     int rc = a53_transport_initialize(&options);
     g_a53_prewarm_target = target;
     klog_printf("kstuff-ng: DIAG A53 prewarm rc=%d target=%d\n", rc, (int)target);
@@ -659,6 +664,51 @@ void fpkg_manager_prewarm_a53(void)
     pthread_attr_destroy(&attr);
 }
 
+static uint64_t elapsed_ms_since(const struct timespec *t0,
+                                 const struct timespec *t1)
+{
+    int64_t sec = (int64_t)t1->tv_sec - (int64_t)t0->tv_sec;
+    int64_t nsec = (int64_t)t1->tv_nsec - (int64_t)t0->tv_nsec;
+    if(nsec < 0)
+    {
+        --sec;
+        nsec += 1000000000LL;
+    }
+    if(sec < 0)
+        return 0;
+    return (uint64_t)sec * 1000U + (uint64_t)nsec / 1000000U;
+}
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000U + (uint64_t)ts.tv_nsec / 1000000U;
+}
+
+/* Called at the end of core_main after all kernel R/W work is done, so the
+ * prewarm thread never races kernel_copyout with core_main. Bounded wait:
+ * the installer still checks the state itself, but this keeps the wait off
+ * the install path while it holds kstuff_krw_lock. */
+void fpkg_manager_wait_prewarm(void)
+{
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    uint64_t elapsed_ms = 0;
+    while(g_a53_prewarm_state == 1 && elapsed_ms < 8000U)
+    {
+        usleep(1000);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        elapsed_ms = elapsed_ms_since(&t0, &t1);
+    }
+    klog_printf("kstuff-ng: DIAG A53 prewarm wait state=%d elapsed_ms=%lu%s\n",
+                g_a53_prewarm_state, (unsigned long)elapsed_ms,
+                g_a53_prewarm_state == 1 ? " (timeout)" : "");
+    if(g_a53_prewarm_state == 1)
+        klog_printf("kstuff-ng: fpkg-resume: [!] A53 prewarm still running after %lu ms; installer will wait up to 3000 ms more before refusing concurrent init\n",
+                    (unsigned long)elapsed_ms);
+}
+
 static int install_msgbuf(uint32_t firmware)
 {
     enum fpkg_target_type target;
@@ -680,8 +730,21 @@ static int install_msgbuf(uint32_t firmware)
     }
     if(g_a53_prewarm_state == 1)
     {
-        while(g_a53_prewarm_state == 1)
+        struct timespec p0, p1;
+        clock_gettime(CLOCK_MONOTONIC, &p0);
+        uint64_t waited = 0;
+        while(g_a53_prewarm_state == 1 && waited < 3000U)
+        {
             usleep(1000);
+            clock_gettime(CLOCK_MONOTONIC, &p1);
+            waited = elapsed_ms_since(&p0, &p1);
+        }
+        if(g_a53_prewarm_state == 1)
+        {
+            klog_printf("kstuff-ng: fpkg-resume: [!] A53 prewarm did not finish after %lu ms; refusing concurrent init\n",
+                        (unsigned long)waited);
+            return install_stage_failed("A53 prewarm timeout", -1);
+        }
     }
     /* The prewarmed transport is only valid for the first (boot-time)
      * install. After rest mode the A53/MP4 device has been reset and the
@@ -690,6 +753,8 @@ static int install_msgbuf(uint32_t firmware)
     const int use_prewarm = !g_a53_prewarm_consumed &&
                             g_a53_prewarm_state == 2 &&
                             g_a53_prewarm_target == target;
+    if(!use_prewarm && !g_a53_prewarm_consumed && g_a53_prewarm_state == 3)
+        klog_printf("kstuff-ng: fpkg-resume: A53 prewarm failed; falling back to fresh transport initialize\n");
     g_a53_prewarm_consumed = 1;
     if(!use_prewarm && a53_transport_initialize(&options))
         return install_stage_failed("initialize MSGBUF A53 transport", -1);
@@ -1180,6 +1245,9 @@ static void complete_resume_gate_request(struct power_monitor_state *monitor,
                monitor->resume_requested, ready ? "confirmed" : "denied");
     monitor->resume_requested = 0;
     monitor->completion_bits = 0;
+    monitor->wake_watch_start_ms = 0;
+    monitor->wake_watch_last_warn_ms = 0;
+    monitor->wake_watch_warned = 0;
 }
 
 static int restore_sleep_security_flag(struct power_monitor_state *monitor)
@@ -1309,7 +1377,15 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
     }
     monitor->resume_requested = (int)request;
     if(request != FPKG_SUSPEND_PREPARE)
+    {
+        if(!monitor->wake_watch_start_ms)
+        {
+            monitor->wake_watch_start_ms = monotonic_ms();
+            monitor->wake_watch_last_warn_ms = 0;
+            monitor->wake_watch_warned = 0;
+        }
         wake_tracef("req-enter 0x%llx state=%u working=%d", (unsigned long long)request, state, working);
+    }
     if(request == FPKG_SUSPEND_PREPARE)
     {
         if(monitor->security_flag_restore_pending)
@@ -1524,6 +1600,30 @@ static void *power_monitor_main(void *arg)
                     monitor->gate_closed = 1;
                     complete_resume_gate_request(monitor, 0);
                 }
+            }
+        }
+        /* Wake-progress watchdog: a resume request that has not been
+         * confirmed/denied within 30 s is almost certainly stuck in the
+         * reinstall or worker path. Warn (and repeat every 30 s) in both the
+         * synchronous wake trace and the klog so the stall point is visible
+         * without changing the flow. */
+        if(monitor->wake_watch_start_ms)
+        {
+            const uint64_t now_ms = monotonic_ms();
+            const uint64_t waited = now_ms > monitor->wake_watch_start_ms
+                                    ? now_ms - monitor->wake_watch_start_ms : 0;
+            if(waited >= 30000U &&
+               (!monitor->wake_watch_warned ||
+                now_ms - monitor->wake_watch_last_warn_ms >= 30000U))
+            {
+                monitor->wake_watch_warned = 1;
+                monitor->wake_watch_last_warn_ms = now_ms;
+                wake_tracef("wake-watchdog stall elapsed_ms=%lu req=0x%x validation=%d state=%u",
+                            (unsigned long)waited, monitor->resume_requested,
+                            monitor->validation_required, state);
+                klog_printf("kstuff-ng: fpkg-resume: [!] wake progress stalled for %lu ms (req=0x%x validation=%d state=%u)\n",
+                            (unsigned long)waited, monitor->resume_requested,
+                            monitor->validation_required, state);
             }
         }
         usleep(POWER_POLL_INTERVAL_US);
