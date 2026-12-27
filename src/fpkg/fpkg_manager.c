@@ -444,8 +444,12 @@ static int restore_resume_contexts(struct power_monitor_state *monitor)
         return -1;
     }
     monitor->early_resume_armed = 0;
-    klog_printf("kstuff-ng: fpkg-resume: original callback contexts restored mounts=%u\n",
-               monitor->resume_mount_count);
+    unsigned pending_workers = 0;
+    for(unsigned i = 0; i < monitor->resume_mount_count; ++i)
+        if(monitor->resume_mounts[i].worker_context)
+            ++pending_workers;
+    klog_printf("kstuff-ng: fpkg-resume: original callback contexts restored mounts=%u workers=%u\n",
+               monitor->resume_mount_count, pending_workers);
     return 0;
 }
 
@@ -459,6 +463,7 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
     if(!profile || resolve_fpkg_kekcall_target() ||
        query_plaintext_fpkg_count(&count) || count != monitor->resume_mount_count)
         return -1;
+    unsigned resumed_workers = 0;
     for(unsigned i = 0; i < monitor->resume_mount_count; ++i)
     {
         struct fpkg_resume_mount *mount = &monitor->resume_mounts[i];
@@ -478,9 +483,10 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
            pending || (suspended & 1))
             return -1;
         mount->worker_context = 0;
+        ++resumed_workers;
     }
-    klog_printf("kstuff-ng: fpkg-resume: original FPKG I/O workers ready mounts=%u\n",
-               monitor->resume_mount_count);
+    klog_printf("kstuff-ng: fpkg-resume: original FPKG I/O workers ready mounts=%u workers=%u\n",
+               monitor->resume_mount_count, resumed_workers);
     clear_resume_shadow_state(monitor);
     return 0;
 }
@@ -837,7 +843,7 @@ static unsigned collect_appswap_threads_locked(struct appswap_thread_sample *out
             int is_io = strcmp(name, "SceAppswapIo") == 0;
             if(is_io ||
                strncmp(name, "SceAppswapComp", 14) == 0 ||
-               strncmp(name, "SceTaskQ: a53mm", 15) == 0)
+               strstr(name, "a53mm") != NULL)
             {
                 struct appswap_thread_sample *s = &out[count];
                 memset(s, 0, sizeof(*s));
@@ -868,12 +874,28 @@ static int wait_for_appswap_a53mm_idle(kernel_event_flag_t event_flag)
         APPSWAP_TRACK_MAX = 32U,
         APPSWAP_IDLE_POLLS_INITIAL = 15U,
         APPSWAP_IDLE_POLLS_AFTER_ACTIVE = 20U,
-        /* The ShellCore gate gives up after 60 s and a 14.xx alias-L2
+        /* The ShellCore gate gives up after 60 s and a 14.23 alias-L2
          * install takes about 21 s, so leave room for both. */
         APPSWAP_MAX_WAIT_POLLS = 250U,
         /* Used when no worker thread was found (unknown thread layout). */
         APPSWAP_BLIND_WAIT_POLLS = 100U,
+        /* 14.40/14.42: do not release forceResumeAllApps while APPSWAP/A53MM
+         * restore may still be running. A premature release was followed by
+         * A53 ZCN errors and a wedged storage stack on 14.42. Keep a longer
+         * quiet window and a minimum hold (100 ms poll tick). */
+        APPSWAP_SLOW_QUIET_POLLS = 50U,
+        APPSWAP_SLOW_MIN_HOLD_POLLS = 150U,
+        APPSWAP_SLOW_MAX_WAIT_POLLS = 500U,
     };
+    const uint32_t fw = kernel_get_fw_version() >> 16;
+    const int slow_wake = fw == 0x1440U || fw == 0x1442U;
+    const unsigned initial_polls = slow_wake ? APPSWAP_SLOW_QUIET_POLLS
+                                             : APPSWAP_IDLE_POLLS_INITIAL;
+    const unsigned after_active_polls = slow_wake ? APPSWAP_SLOW_QUIET_POLLS
+                                                  : APPSWAP_IDLE_POLLS_AFTER_ACTIVE;
+    const unsigned min_hold_polls = slow_wake ? APPSWAP_SLOW_MIN_HOLD_POLLS : 0U;
+    const unsigned max_wait_polls = slow_wake ? APPSWAP_SLOW_MAX_WAIT_POLLS
+                                              : APPSWAP_MAX_WAIT_POLLS;
     struct appswap_thread_sample threads[APPSWAP_TRACK_MAX];
     kstuff_krw_lock();
     unsigned count = collect_appswap_threads_locked(threads, APPSWAP_TRACK_MAX);
@@ -888,7 +910,7 @@ static int wait_for_appswap_a53mm_idle(kernel_event_flag_t event_flag)
     int saw_active = 0;
     int logged_waiting = 0;
 
-    while(total_polls < APPSWAP_MAX_WAIT_POLLS)
+    while(total_polls < max_wait_polls)
     {
         uint64_t pattern = 0;
         if(sceKernelPollEventFlag(event_flag, EVENT_FLAG_ALL_BITS,
@@ -925,20 +947,21 @@ static int wait_for_appswap_a53mm_idle(kernel_event_flag_t event_flag)
         {
             ++quiet_polls;
             unsigned target = !count ? APPSWAP_BLIND_WAIT_POLLS
-                            : saw_active ? APPSWAP_IDLE_POLLS_AFTER_ACTIVE
-                                         : APPSWAP_IDLE_POLLS_INITIAL;
-            if(quiet_polls >= target)
+                            : saw_active ? after_active_polls
+                                         : initial_polls;
+            if(quiet_polls >= target && total_polls >= min_hold_polls)
             {
-                klog_printf("kstuff-ng: fpkg-resume: APPSWAP/A53MM settled after %u ms (active_polls=%u, threads=%u)\n",
+                klog_printf("kstuff-ng: fpkg-resume: APPSWAP/A53MM settled after %u ms (active_polls=%u, threads=%u, min_hold_polls=%u)\n",
                             total_polls * (POWER_POLL_INTERVAL_US / 1000U),
-                            active_polls, count);
+                            active_polls, count, min_hold_polls);
                 return 0;
             }
         }
     }
 
-    klog_printf("kstuff-ng: fpkg-resume: APPSWAP/A53MM wait cap reached after %u ms (active_polls=%u)\n",
-                total_polls * (POWER_POLL_INTERVAL_US / 1000U), active_polls);
+    klog_printf("kstuff-ng: fpkg-resume: APPSWAP/A53MM wait cap reached after %u ms (active_polls=%u, min_hold_polls=%u)\n",
+                total_polls * (POWER_POLL_INTERVAL_US / 1000U), active_polls,
+                min_hold_polls);
     return 0;
 }
 
@@ -946,15 +969,20 @@ static int fpkg_manager_resume(struct power_monitor_state *monitor)
 {
     /* The A53 page-table race (a53_transport_alias_race_1423) deadlocks
      * in-kernel the first time it is re-driven after a wake from rest (seen
-     * on 14.42: the third race, the R-X exec alias, launches and never
+     * on 14.42/14.40: the third race, the R-X exec alias, launches and never
      * returns, hanging the console). A clean rejected PREPARE already lets us
-     * reuse the resident patch; extend that to the common no-mount resume.
-     * With no retained FPKG mounts there is no per-mount key/worker state to
-     * rebuild, and the static kernel patch survives suspend-to-RAM, so
-     * reusing it is both correct and avoids the hang. If the patch were in
-     * fact gone, FPKG support is simply off until the next cold boot, which
-     * is strictly better than an unrecoverable wake hang. */
-    int reuse = !monitor->early_resume_failed && !monitor->resume_mount_count &&
+     * reuse the resident patch; the static kernel patch survives
+     * suspend-to-RAM, so reusing it instead of re-driving the race is
+     * correct whether or not a mount was retained: by the time we get here
+     * with a retained mount, restore_resume_contexts() has already used
+     * kernel_copyin/kernel_copyout to move its shadow callback contexts back
+     * in, which only works if the resident patch's kernel R/W dispatcher is
+     * already alive, i.e. survived the sleep. Per-mount worker state is
+     * rebuilt afterwards by resume_original_fpkg_workers(), which also only
+     * needs that same dispatcher, not a freshly re-driven race. If the patch
+     * were in fact gone, FPKG support is simply off until the next cold
+     * boot, which is strictly better than an unrecoverable wake hang. */
+    int reuse = !monitor->early_resume_failed &&
                 (monitor->patch_reuse == FPKG_PATCH_REUSE_REJECTED ||
                  (g_patch_resident && !g_fpkg_reboot_required));
     int reuse_rejected = monitor->patch_reuse == FPKG_PATCH_REUSE_REJECTED;
@@ -962,9 +990,9 @@ static int fpkg_manager_resume(struct power_monitor_state *monitor)
     klog_printf("kstuff-ng: fpkg-resume: %s\n",
                 reuse ? (reuse_rejected
                          ? "preparation rejected; reusing verified FPKG patch"
-                         : "no retained mounts; reusing resident FPKG patch")
+                         : "reusing resident FPKG patch")
                       : "manager: validation begin");
-    if(!reuse && monitor->resume_requested == FPKG_RESUME_REQUEST &&
+    if(monitor->resume_requested == FPKG_RESUME_REQUEST &&
        (kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
     {
         if(wait_for_appswap_a53mm_idle(monitor->event_flag))
