@@ -845,6 +845,11 @@ static void fself_p3_trace(uint8_t site, uint8_t outcome, uint32_t id, uint16_t 
           outcome < FSELF_P3_EV_COUNT ? s_p3_outcome_names[outcome] : "?", id, (unsigned int)count, value);
 }
 
+void fself_p3_debug_trace(uint32_t id, uint16_t count, uint32_t value)
+{
+    fself_p3_trace(0xff, FSELF_P3_EV_XO, id, count, value);
+}
+
 /* UELF took the real lock for td at site index: the watchdog times the hold from here. */
 static void fself_p3_note_holder(uint64_t td, int index)
 {
@@ -1396,6 +1401,26 @@ static void fself_p3_deny_xo(int index, uint64_t header, uint32_t size)
  * header is swapped for the kernel's signed mini-syscore header so SAMU
  * creates a real context; the return trap restores it and records the id.
  */
+/* No-TF execve hook runs at syscall entry; if p_appinfo is not attached yet, set the wire bit when the
+ * kernel verifies the FSELF header, before application_on_exec_switched_vmspace copies it to vm_map. */
+static void fself_p3_try_set_app_wire(uint32_t tag)
+{
+    uint64_t fw = FWVER;
+    if(fw < 0x1400 || fw > 0x1442)
+        return;
+    uint64_t td, proc, appinfo;
+    uint32_t flags;
+    if(copy_current_thread_from_pcpu_cached(&td) || !td
+    || copy_u64_from_kernel(&proc, td + td_proc) || !proc
+    || copy_u64_from_kernel(&appinfo, proc + 0x578) || !appinfo
+    || copy_u32_from_kernel(&flags, appinfo + 0x150) || (flags & 0x100))
+        return;
+    const uint32_t newflags = flags | 0x100;
+    if(copy_u32_to_kernel(appinfo + 0x150, newflags))
+        return;
+    fself_p3_debug_trace((uint32_t)appinfo, (uint16_t)(newflags & 0xffff), 0x77777700u | tag);
+}
+
 static void fself_p3_verify_header(uint64_t* regs, int index, uint64_t td, uint64_t request)
 {
     const uint64_t ctx = regs[RBX];
@@ -1420,6 +1445,8 @@ static void fself_p3_verify_header(uint64_t* regs, int index, uint64_t td, uint6
     if(fself)
         fself_p3_deny_xo(index, header, size);
 #endif
+    if(fself)
+        fself_p3_try_set_app_wire(1);
     uint8_t* backup = shared_area.fself_p3.hdr_backup;
     const size_t backup_size = sizeof(shared_area.fself_p3.hdr_backup);
     if(fself)

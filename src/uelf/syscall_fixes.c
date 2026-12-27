@@ -28,7 +28,8 @@ static void fix_app_wire_flag(uint64_t* regs)
                                 fw < 0x200 ? 0xfc :
                                 fw < 0x700 ? 0x108 :
                                 fw < 0x800 ? 0x118 :
-                                fw < 0x900 ? 0x120 : 0x140;
+                                fw < 0x900 ? 0x120 :
+                                fw < 0x1400 ? 0x140 : 0x150;
 
     uint64_t td, proc, imgp, imgp_proc, path_ptr, appinfo;
     uint16_t flags;
@@ -71,6 +72,47 @@ static void fix_app_wire_flag(uint64_t* regs)
 }
 
 #if KSTUFF_KELF_NO_TF
+#include "fself.h"
+
+/* No-TF: execve is not DR-hooked, so set the appinfo wire bit at syscall entry.
+ * 14.x application_on_exec_switched_vmspace reads the flags dword at appinfo+0x150
+ * and copies bit 0x100 to vm_map bit 0x4 (wiring the app's segments during exec). */
+void handle_syscall_execve_notf(uint64_t* regs)
+{
+    const uint64_t fw = FWVER;
+    if(fw < 0x100 || fw > 0x1442)
+        return;
+    const uint64_t td = regs[RDI];
+    if(!td)
+        return;
+    uint64_t proc = 0, appinfo = 0;
+    if(copy_u64_from_kernel(&proc, td + td_proc) || !proc)
+        return;
+    const uint64_t proc_appinfo_offset = fw < 0x300 ? 0x500 :
+                                         fw < 0x600 ? 0x538 :
+                                         fw < 0x700 ? 0x560 :
+                                         fw < 0x1000 ? 0x568 :
+                                         fw < 0x1200 ? 0x570 : 0x578;
+    const uint64_t wire_flag_offset = fw < 0x900 ? 0x120 : fw < 0x1400 ? 0x140 : 0x150;
+    if(copy_u64_from_kernel(&appinfo, proc + proc_appinfo_offset) || !appinfo)
+    {
+#if KSTUFF_FSELF_P3
+        fself_p3_debug_trace((uint32_t)proc, 0, 0x0);
+#endif
+        return;
+    }
+    uint32_t flags = 0;
+    if(copy_u32_from_kernel(&flags, appinfo + wire_flag_offset))
+        return;
+    const uint32_t newflags = flags | 0x100;
+    if(newflags != flags)
+        (void)copy_u32_to_kernel(appinfo + wire_flag_offset, newflags);
+#if KSTUFF_FSELF_P3
+    fself_p3_debug_trace((uint32_t)appinfo, (uint16_t)(newflags & 0xffff),
+                         (uint32_t)(appinfo >> 32) );
+#endif
+}
+
 /* No debug-register watchpoint at mprotect_fix_start on 14.xx.  At syscall
  * entry, widen the calling process's vm_map max_protection for the requested
  * range so the real SYS_mprotect check accepts PROT_EXEC.  Same layout as
