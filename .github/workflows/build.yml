@@ -132,6 +132,7 @@ jobs:
 
           manifest = {
               "name": "ElKerninoStuff (kstuff-ng 14.xx)",
+              "icons_url": f"https://raw.githubusercontent.com/{repo}/main/.github/assets/icons.json",
               "payloads": [
                   {
                       "id": "elkerninostuff",
@@ -144,6 +145,7 @@ jobs:
                       "category": "Kernel Exploit",
                       "checksum": checksum,
                       "author": "Fenix46",
+                      "icon_key": "elkerninostuff",
                       "details_url": f"https://raw.githubusercontent.com/{repo}/main/README.md",
                       "source": f"https://github.com/{repo}/releases",
                   }
