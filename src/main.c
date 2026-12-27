@@ -210,6 +210,24 @@ static void* p3_writer(void* arg)
 #define P3_STAGE(s) ((void)0)
 #endif
 
+/* Start the p3 file writer at the very top of main(): the queue used to hold
+ * early lines in memory until the end of main, so a hard freeze during
+ * core_main left kstuff_p3.log with zero bytes of the failing boot. */
+static void p3_start_logging(void)
+{
+#if KSTUFF_FSELF_P3
+    static int started;
+    if(started)
+        return;
+    started = 1;
+    pthread_t td;
+    int rc_w = pthread_create(&td, 0, p3_writer, 0);
+    int rc_k = pthread_create(&td, 0, p3_klog_thread, 0);
+    p3_relay("kstuff-ng: DIAG P3 relay start (deny=%d noxo=%d writer=%d klog=%d)\n",
+             KSTUFF_FSELF_P3_DENY, KSTUFF_FSELF_P3_NOXO, rc_w, rc_k);
+#endif
+}
+
 #if KSTUFF_FSELF_P3
 /* Prints trace events written since `*seen`; returns whether any were new. */
 static int p3_drain_trace(const struct kstuff_fself_p3* p3, uint64_t* seen)
@@ -358,6 +376,7 @@ static void elfldr_hold_release(int extra_ms) { (void)extra_ms; }
 
 int main(void)
 {
+    p3_start_logging();
     sceKernelSetProcessName("kstuff.elf");
     payload_args_t* args = payload_get_args();
     if(!args)
@@ -458,10 +477,6 @@ int main(void)
     uint64_t p3_fself_seen[15] = {0};
     int p3_first_fself = 1;
     uint64_t p3_trace_seen = 0;
-    pthread_t p3_writer_td, p3_klog_td;
-    int p3_writer_rc = pthread_create(&p3_writer_td, 0, p3_writer, 0);
-    int p3_klog_rc = pthread_create(&p3_klog_td, 0, p3_klog_thread, 0);
-    p3_relay("kstuff-ng: DIAG P3 relay start (deny=%d noxo=%d writer=%d klog=%d)\n", KSTUFF_FSELF_P3_DENY, KSTUFF_FSELF_P3_NOXO, p3_writer_rc, p3_klog_rc);
     // 100 ms idle; 10 ms for 2 s after any trace event, so an FSELF launch is logged before a panic can take the console down.
     enum { P3_POLL_US = 100000, P3_FAST_POLL_US = 10000, P3_FAST_MS = 2000, P3_FULL_PASS_MS = 1000 };
     uint64_t p3_last_full_ms = 0;

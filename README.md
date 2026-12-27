@@ -5,21 +5,60 @@ Faster FPKG install on PS5 firmware **14.40** — a timing/round-trip optimizati
 complete rest-mode wake fix for retained FPKG mounts.
 
 On 14.40 the ELF-load to `FPKG patch installed successfully` popup originally takes
-**~28–29 s** (measured from `core_main entry` in `/data/kstuff_p3.log`). This repo brings
-it down to **~9.8 s (stable)** or **~8.7 s (turbo)** with all runtime features
+**~28–29 s**. This repo brings it down to **~9.6 s (stable)** or **~8.5 s (turbo)**
+(measured from `args ok` in `/data/kstuff_p3.log`) with all runtime features
 (shellcore patches, FPKG P2, FSELF P3, power hooks, crypt hooks) unchanged from upstream.
 Both builds also serialize pldmgr autoload via elfldr-hold so other payloads can no longer
 crash during the arming window, with **no `!delay` item needed** in `autoload.txt`.
 
-## Variants (v0.1.8)
+## Variants (v0.1.9)
 
-| Variant | Binary | SHA-256 | entry → popup | install `total_ms` | Notes |
+| Variant | Binary | SHA-256 | `args ok` → popup | install `total_ms` | Notes |
 |---|---|---|---|---|---|
-| **Stable** (test53, recommended) | `dist/kstuff-ng-14.40-stable-test53.elf` | `3b29760f0dc86d1b244aa67ecf11f10605552024fa3c85c0070de5fd8eb33a5c` | **~10 s** | ~8.3 s incl. serialized prewarm | Full readback verification of all four raced PTEs/descriptors + up to 3 retries, elfldr-hold (`EXTRA=0`), prewarm serialized after `core_main` kernel R/W, wake watchdog. **Wake path identical to hardware-verified test49** (15 s standby → wake ~12 s → FPKG game keeps playing). |
-| **Turbo** (test53) | `dist/kstuff-ng-14.40-turbo-test53.elf` | `ce27906087cba9268038fd6ca93ccfd4a1444be37096ad8660aadac700d8e014` | **~9 s** (est.) | ~7 s (est.) | Same wake/rest-mode fixes as stable; skips the ~1.14 s merged readback and trusts the worker reply. Not yet re-tested on hardware at release time. If a race ever misses, the load may hang/crash; reboot and use the stable build. |
+| **Stable** (test58, recommended) | `dist/kstuff-ng-14.40-stable-test58.elf` | `f7d2cd88763972c1498d1e307e5a942efcbf9a532df58bcca52ff1cd72261495` | **~9.6 s** | ~6.5 s (+2.2 s serialized prewarm) | Full readback verification of all four raced PTEs/descriptors + up to 3 retries, elfldr-hold (`EXTRA=0`), prewarm serialized at the end of `core_main`, wake watchdog, early p3 logging. Arming window 0.66 s. Hardware-verified: cold boot 8/8 autoload + standby→wake (reinstall 8.5 s → `request=0x1 confirmed`). |
+| **Turbo** (test58) | `dist/kstuff-ng-14.40-turbo-test58.elf` | `832a8b10bb2243b1720aaa73978fb9a41bb15073fbdfcb9402e460b35934d986` | **~8.5 s** (est.) | ~5.4 s (est.) | Same fixes as stable; skips the ~1.14 s merged readback and trusts the worker reply. Not yet re-tested on hardware at release time. If a race ever misses, the load may hang/crash; reboot and use the stable build. |
 
 Both variants are built from this tree: `KSTUFF_SKIP_RACE_VERIFY=0` → stable, `=1` → turbo,
-with `KSTUFF_ELFLDR_HOLD=1 KSTUFF_ELFLDR_HOLD_EXTRA_MS=0`.
+with `KSTUFF_ELFLDR_HOLD=1 KSTUFF_ELFLDR_HOLD_EXTRA_MS=0 KSTUFF_DIAG_SLOW=0`.
+
+## v0.1.9: short arming window (aligns with v1.06) + early crash logging
+
+### What changed since v0.1.8
+1. **`core_main` diagnostic settle pauses are now compiled out** (`KSTUFF_DIAG_SLOW=0`
+   default, `src/core/core_main.c`, `Makefile`): ElKerninoStuff 0.1.5 kept the debug
+   `usleep()` settle pauses always on (KB loop 60 ms, S2–S6 2 ms, TSS/IDT reads 120 ms ×9,
+   H-block 150 ms ×3, H3–H16 10 ms — ~2.3 s in total). They are now `diag_settle(us)`,
+   a no-op unless the build sets `KSTUFF_DIAG_SLOW=1`. v1.06 compiles the same pauses to
+   no-ops by default, which is why its arming window finishes before pldmgr's autoload
+   burst.
+   - `args ok → DIAG S6 power hooks installed`: **3.00 s → 0.66 s**
+   - `elfldr hold released after`: **5.36 s → 3.01 s**
+   - `args ok → FPKG patch installed successfully`: **11.9 s → 9.6 s**
+   - Kernel stability on 14.40 is *not* affected: hardware-verified cold boot, all race
+     rounds with 0 retries, 8/8 autoload payloads done.
+2. **Early p3 logging** (`p3_start_logging()` at the top of `main()`): the p3 file writer
+   (100 ms fsync) and klog relay threads now start before `args ok`. Previously they were
+   only created at the end of `main()`, so lines logged during `core_main` sat in a 16 KB
+   memory queue and were lost when a boot hard-froze (several diagnostic builds left
+   zero bytes in `/data/kstuff_p3.log`). Purely diagnostic; timings unchanged.
+3. `elfldr-hold` remains required: builds without it (test55/test56) hard-froze during
+   autoload on 14.40 regardless of arming-window length.
+
+### Hardware verification (test58, stable, 14.40)
+```
+39.927  DIAG P3 relay start → args ok / hold connected
+40.586  DIAG S6 power hooks installed            (0.66 s)
+40.661  A53 prewarm start → rc=0 (41.726) → wait state=2 elapsed_ms=2220 (42.881)
+42.885  core_main returned 0
+42.936  elfldr hold released after 3009ms
+49.541  DIAG INSTALL result=0 total_ms=6570
+49.544  FPKG patch installed successfully        (9.62 s from args ok)
+autoload: 8/8 done (kstuff + 6 payloads + onionhen)
+standby → wake: state=1000 → reinstall 8495 ms → request=0x1 confirmed
+```
+Also verified: test54 (same change without early logging) 2/2 standby→wake; test53
+baseline warmed/installed normally; test53/54/58 wake paths all complete
+`worker-kekcall-done pending=0` → `complete-gate req=0x1`.
 
 ## v0.1.8: boot-install hang fix and wake diagnostics
 
@@ -170,12 +209,12 @@ Requires the [ps5-payload-sdk](https://github.com/ps5-payload-dev/ps5-payload-sd
 `module/` submodules (`git submodule update --init`).
 
 ```sh
-# Stable (~9.7 s, autoload-safe)
+# Stable (~9.6 s, autoload-safe)
 make -j8 ALIAS_RACE_GRACE_MS=10 ALIAS_RACE_COPY_SIZE=0x2000 KSTUFF_SKIP_RACE_VERIFY=0 \
-  KSTUFF_ELFLDR_HOLD=1 KSTUFF_ELFLDR_HOLD_EXTRA_MS=0
-# Turbo (~8.7 s, autoload-safe)
+  KSTUFF_ELFLDR_HOLD=1 KSTUFF_ELFLDR_HOLD_EXTRA_MS=0 KSTUFF_DIAG_SLOW=0
+# Turbo (~8.5 s, autoload-safe)
 make -j8 ALIAS_RACE_GRACE_MS=10 ALIAS_RACE_COPY_SIZE=0x2000 KSTUFF_SKIP_RACE_VERIFY=1 \
-  KSTUFF_ELFLDR_HOLD=1 KSTUFF_ELFLDR_HOLD_EXTRA_MS=0
+  KSTUFF_ELFLDR_HOLD=1 KSTUFF_ELFLDR_HOLD_EXTRA_MS=0 KSTUFF_DIAG_SLOW=0
 ```
 
 The resulting `kstuff.elf` should hash to the values in the table above
@@ -184,7 +223,7 @@ The resulting `kstuff.elf` should hash to the values in the table above
 ## Usage
 
 Load it like the upstream payload (place it in your payload directory / upload via
-your payload manager). On 14.40 retail the first FPKG patch will report success ~8.7–9.7 s
+your payload manager). On 14.40 retail the first FPKG patch will report success ~8.5–9.6 s
 after the ELF starts instead of ~28–29 s.
 
 > Only the 14.40 retail `alias_install_1423` path was tuned and tested.
@@ -195,9 +234,12 @@ after the ELF starts instead of ~28–29 s.
   the race always succeeded on the first attempt (`events=1`, 0 retries), so
   `worker verified=74 publications=4`.
 - Rest-mode wake with retained mounts was hardware-verified on 14.40 with T49 (stable):
-  wake completes in ~12 s and the mounted FPKG game keeps working. test53 keeps the same
-  wake code path (differences are the prewarm serialization and elapsed_ms fix, plus watchdog
-  logging); test53 was not separately re-run through a standby cycle at release time.
+  wake completes in ~12 s and the mounted FPKG game keeps working. test53, test54 and
+  test58 keep the same wake code path and all completed successful wake cycles on hardware
+  (reinstall ~8.5 s → `request=0x1 confirmed`, mounted FPKG game keeps playing).
+- Arming-window timings are measured from `args ok` to `FPKG patch installed successfully`
+  in `/data/kstuff_p3.log`; prewarm runs serialized at the end of `core_main` and adds
+  ~2.2 s to `core_main` return while removing all fixed debug settle waits (~2.3 s).
 - Stable keeps full verification: a failed race retries, then returns
   `FPKG_PATCH_REBOOT_REQUIRED` (no crash, no bad mapping persists).
 - Turbo removes that check for 1.14 s. Prefer stable for daily use; comments/PRs welcome.
