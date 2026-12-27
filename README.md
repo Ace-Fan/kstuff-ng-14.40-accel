@@ -59,6 +59,14 @@ ElKerninoStuff  ->  shadowmountplus  ->  nanodns  ->  ftpsrv
 
 This is a startup-order recommendation for that combination, not a list of build dependencies.
 
+### Payload Manager source URL
+
+To receive updates directly inside PS5 Payload Manager, open **Settings -> Manage Sources -> Add Source** and paste:
+
+```text
+https://github.com/Fenix46/kstuff-ng-14.xx/releases/latest/download/repo.json
+```
+
 <details>
 <summary><strong>Verify your download on Windows</strong></summary>
 
