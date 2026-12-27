@@ -206,6 +206,22 @@ static void p3_start_logging(void)
 #endif
 }
 
+/* Diagnostic-only bridge so FPKG timing lines land in kstuff_p3.log. */
+void kstuff_p3_log(const char* fmt, ...)
+{
+#if KSTUFF_FSELF_P3
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if(n > 0)
+        p3_relay("%s", buf);
+#else
+    (void)fmt;
+#endif
+}
+
 #if KSTUFF_FSELF_P3
 /* Prints trace events written since `*seen`; returns whether any were new. */
 static int p3_drain_trace(const struct kstuff_fself_p3* p3, uint64_t* seen)

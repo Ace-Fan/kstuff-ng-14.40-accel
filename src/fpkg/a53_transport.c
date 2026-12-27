@@ -21,6 +21,7 @@
 
 #include <ps5/kernel.h>
 #include "utils.h"
+extern void kstuff_p3_log(const char* fmt, ...);
 
 #ifndef ALIAS_RACE_GRACE_MS
 #define ALIAS_RACE_GRACE_MS 10
@@ -2860,7 +2861,7 @@ int a53_transport_alias_send_1423(const void *request, uint32_t request_size,
                 const struct timespec timeout = {15, 0};
                 events = kevent_retry_eintr(kq, NULL, 0, &event, 1, &timeout);
             }
-            klog_printf("kstuff-ng: DIAG RACE spin_off=0x%x max_ms=%u end=%s "
+            kstuff_p3_log("kstuff-ng: DIAG RACE spin_off=0x%x max_ms=%u end=%s "
                         "event_ms=%lu spin_end_ms=%lu events=%d\n",
                         spin_off, (unsigned)spin_ms, end_reason,
                         (unsigned long)event_ms, (unsigned long)spin_end_ms, events);
