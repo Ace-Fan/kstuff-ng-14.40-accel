@@ -733,6 +733,7 @@ int main(void)
                                 if(klogk_line_len >= 10
                                 && !memcmp(klogk_line, "kstuff-k:", 9))
                                 {
+#if KSTUFF_P3_FILE_LOG
                                     char stamped[sizeof(klogk_line) + 32];
                                     int m = snprintf(stamped, sizeof(stamped),
                                                      "%lu.%03lu %s\n",
@@ -742,6 +743,7 @@ int main(void)
                                     if(m > 0)
                                         p3_queue_put(&s_p3_file, stamped,
                                                      (size_t)m < sizeof(stamped) ? (size_t)m : sizeof(stamped) - 1);
+#endif
 #if KSTUFF_DIAG_RETAIL_PROBE
                                     if(strstr(klogk_line, "DIAGSV")
                                     || strstr(klogk_line, "DIAGNM")
