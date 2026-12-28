@@ -27,6 +27,8 @@ KSTUFF_DIAG_TEXTDUMP ?= 0
 KSTUFF_DIAG_MARKERS ?= 0
 # Diagnostic: arm SblPfs:sx on every FPKG nmount and log verifyImage sx return state (retail probe).
 KSTUFF_DIAG_RETAIL_PROBE ?= 0
+# Diagnostic-only ShellCore hooks for the PS5 add-on mount/request path.
+KSTUFF_DLC_DIAG ?= 0
 # 14.xx no-TF only: FPKG verifyImage via SblPfs:sx owner poisoning (P1) plus return-address hijack (P2)
 KSTUFF_FPKG_P2 ?= 1
 ifneq ($(KSTUFF_FPKG_P2),0)
@@ -61,7 +63,7 @@ KSTUFF_FSELF_P3_NOXO ?= 1
 # 14.xx diagnostic file logger (/data/kstuff_p3.log):
 #   0 = off, 1 = minimal release log (default), 2 = full verbose trace
 KSTUFF_P3_FILE_LOG ?= 1
-CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_P2_CLEANUP_MOUNT_ARM=$(KSTUFF_P2_CLEANUP_MOUNT_ARM) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_P3_FILE_LOG=$(KSTUFF_P3_FILE_LOG) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE) -DKSTUFF_DIAG_TEXTDUMP=$(KSTUFF_DIAG_TEXTDUMP) -DKSTUFF_DIAG_MARKERS=$(KSTUFF_DIAG_MARKERS) -DKSTUFF_DIAG_RETAIL_PROBE=$(KSTUFF_DIAG_RETAIL_PROBE)
+CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_P2_CLEANUP_MOUNT_ARM=$(KSTUFF_P2_CLEANUP_MOUNT_ARM) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_P3_FILE_LOG=$(KSTUFF_P3_FILE_LOG) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE) -DKSTUFF_DIAG_TEXTDUMP=$(KSTUFF_DIAG_TEXTDUMP) -DKSTUFF_DIAG_MARKERS=$(KSTUFF_DIAG_MARKERS) -DKSTUFF_DIAG_RETAIL_PROBE=$(KSTUFF_DIAG_RETAIL_PROBE) -DKSTUFF_DLC_DIAG=$(KSTUFF_DLC_DIAG)
 ifneq ($(KSTUFF_DIAG_STDOUT),0)
 CPPFLAGS += -Dklog_printf=diag_klog_printf
 else
@@ -105,6 +107,9 @@ OBJS := $(SRC:.c=.o)
 OBJS += src/core/end_shim.o
 
 FREESTANDING := src/r0run.o src/core/shellcore_hooks/fpkg_mount_blob.o src/core/shellcore_hooks/fpkg_resume_blob.o
+ifeq ($(KSTUFF_DLC_DIAG),1)
+FREESTANDING += src/core/shellcore_hooks/dlc_diag_blob.o
+endif
 
 FPKG_BUILD := build/fpkg
 FPKG_ALIAS_IMAGES := $(FPKG_BUILD)/fpkg_alias_worker.bin
@@ -175,6 +180,13 @@ src/core/shellcore_hooks/fpkg_resume.bin: src/core/shellcore_hooks/fpkg_resume.a
 	@test $$(wc -c < $@) -le $$((0x4000)) || (echo "fpkg_resume.bin exceeds the ShellCore wrapper mapping"; rm -f $@; false)
 
 src/core/shellcore_hooks/fpkg_resume_blob.o: src/core/shellcore_hooks/fpkg_resume_blob.asm src/core/shellcore_hooks/fpkg_resume.bin
+	$(YASM) -f elf64 $< -o $@
+
+src/core/shellcore_hooks/dlc_diag.bin: src/core/shellcore_hooks/dlc_diag.asm $(BUILD_CONFIG)
+	$(YASM) -f bin $< -o $@
+	@test $$(wc -c < $@) -le $$((0x2000)) || (echo "dlc_diag.bin exceeds the ShellCore diagnostic mapping"; rm -f $@; false)
+
+src/core/shellcore_hooks/dlc_diag_blob.o: src/core/shellcore_hooks/dlc_diag_blob.asm src/core/shellcore_hooks/dlc_diag.bin
 	$(YASM) -f elf64 $< -o $@
 
 $(FPKG_BUILD):
@@ -307,7 +319,7 @@ src/core/end_shim.o: src/core/end_shim.S $(BUILD_CONFIG)
 clean:
 	rm -f $(OBJS) $(FREESTANDING) kstuff.elf
 	find src build -name '*.d' -delete 2>/dev/null || true
-	rm -f src/kelf src/kelf.o src/core/shellcore_hooks/fpkg_mount.bin src/core/shellcore_hooks/fpkg_resume.bin src/structs.inc
+	rm -f src/kelf src/kelf.o src/core/shellcore_hooks/fpkg_mount.bin src/core/shellcore_hooks/fpkg_resume.bin src/core/shellcore_hooks/dlc_diag.bin src/structs.inc
 	rm -f src/uelf/uelf src/uelf/uelf.bin src/uelf/crt.o
 	rm -f $(BUILD_CONFIG)
 	rm -rf $(FPKG_BUILD)
