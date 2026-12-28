@@ -38,26 +38,22 @@ resume timeouts/cancellation and shutdown quiescing itself.
 
 ## Accel layer kept on this branch
 
-1. **elfldr-hold** (`Makefile`: `KSTUFF_ELFLDR_HOLD=1`, `KSTUFF_ELFLDR_HOLD_EXTRA_MS=500`):
-   connects to elfldr's single-connection listener on `127.0.0.1:9021` right after `args ok` and
-   holds it while the ShellCore/ShellUI/app.db arming window is open, so pldmgr autoload payloads
-   queue in the listen backlog instead of racing kstuff (no `!delay` item needed in `autoload.txt`).
-2. **A53 prewarm + alias pre-read prefetch** (`src/fpkg/fpkg_manager.c`,
+1. **A53 prewarm + alias pre-read prefetch** (`src/fpkg/fpkg_manager.c`,
    `src/fpkg/fpkg_msgbuf_backend.c`, `src/core/core_main.c`): at the very end of `core_main`, after
    all kernel R/W work, a detached thread initializes the A53 transport and prefetches the
    `0x100008..0x11F460` alias pre-read window; `fpkg_manager_wait_prewarm()` then waits (8 s cap)
    before `core_main` returns. This hides the first `IOCTL_START` coredump (~1.08 s) and the
    initial pre-read (~1.14 s) behind `core_main` teardown. Prewarm/prefetch are consumed once per
    boot and never reused after rest mode.
-3. **Race copy window override** (`KSTUFF_ALIAS_RACE_COPY_SIZE`, default `0x171140`, range
+2. **Race copy window override** (`KSTUFF_ALIAS_RACE_COPY_SIZE`, default `0x171140`, range
    `0x2000..0x171140`): adopts upstream EchoStretch's conservative `0x171140` default (from
    `0712647`: lower values need per-firmware S3 stress; `0x80000` broke S3 wake on 14.42). The
    knob remains overridable for the `0x2000` setting validated on 14.40 retail (covers the
    `0x4044` builder read).
-4. **Turbo build** (`KSTUFF_SKIP_RACE_VERIFY=0` stable / `=1` turbo): turbo skips the post-race
+3. **Turbo build** (`KSTUFF_SKIP_RACE_VERIFY=0` stable / `=1` turbo): turbo skips the post-race
    PTE/alias readback verification (test, merged exec/dispatch, gate) and trusts the worker reply;
    it logs `(readback skipped)` for each skipped check. Worker reply checks stay enforced.
-5. **Diagnostics in `/data/kstuff_p3.log`** (`KSTUFF_P3_FILE_LOG=1`):
+4. **Diagnostics in `/data/kstuff_p3.log`** (`KSTUFF_P3_FILE_LOG=1`):
    - `p3_start_logging()` runs at the top of `main()` so the P3 file writer/klog relay start
      before `args ok`.
    - `kstuff_p3_log()` bridges FPKG/alias timing lines into the P3 relay regardless of foreground
@@ -66,9 +62,16 @@ resume timeouts/cancellation and shutdown quiescing itself.
      `DIAG RACE spin_off=… max_ms=… copy=… consumed=… writes=…`,
      `DIAG INSTALL result=… total_ms=…`, plus accel's `DIAG A53 prewarm` and
      `DIAG ALIAS prefetch read` lines.
-6. **macOS build fixes**: the `src/core/%.o` rule is placed before the generic `%.o` rule (GNU make
+5. **macOS build fixes**: the `src/core/%.o` rule is placed before the generic `%.o` rule (GNU make
    3.81 picks the first matching pattern rule), and `ISAL_CFLAGS` adds `-nostdinc -isystem
    $(BSD_HDRS)` so the ISA-L objects do not pull in `__memcpy_chk` from the host headers.
+
+> [!NOTE]
+> The earlier **elfldr-hold** patch (holding elfldr's TCP listener on 9021 during arming) was
+> **removed**. It was a workaround for a pldmgr autoload race that Fenix46 `v0.1.7` no longer
+> exposes: a no-hold build was validated on retail 14.40 (autoload 8/8 completed with queued
+> payloads launching inside the arming window, `DIAG INSTALL result=0 total_ms=10746`, no hang),
+> so the code and its `KSTUFF_ELFLDR_HOLD` / `KSTUFF_ELFLDR_HOLD_EXTRA_MS` knobs are gone.
 
 ## Build
 
@@ -97,9 +100,11 @@ for this sync are in `dist/`:
   `__memcpy_chk`) and their stable builds were run on a retail 14.40 PS5 on 2026-12-29:
   autoload 8/8 done, `kstuff.elf` resident, ≥60 s stable, `DIAG INSTALL result=0`
   (`v106`: `total_ms=6553`; `p2k`: `total_ms=7980`, copy=0x171140).
-- `main` was re-synced to Fenix46 `v0.1.7`; both variants build cleanly. Hardware test on the
-  same 14.40 PS5 (2026-12-29, stable build): autoload 8/8 done, `kstuff.elf` resident and alive
-  ≥60 s, elfldr-hold released after 3439 ms (+500 ms), A53 prewarm rc=0 (1.32 s) + alias
-  prefetch rc=0, `DIAG INSTALL result=0 total_ms=10672`. Turbo and rest-mode wake were not
-  re-tested for this 0.1.7 + accel combination; previous `v0.1.9-accel` binaries remain at tag
-  `v0.1.9-accel`.
+- `main` was re-synced to Fenix46 `v0.1.7`; both variants build cleanly. Fenix46 `v0.1.7` wake: `state=1000` →
+  `request=0x1 confirmed` in **27.29 s** (upstream 15.00 s APPSWAP/A53MM settle wait +
+  `DIAG INSTALL total_ms=12020`, 4 alias races, prewarm/prefetch; autoload 8/8, game retained);
+  cold boot install `total_ms=10672` (prewarm 1.32 s + prefetch, 4 races ≈1.88 s each). The
+  language-game load-to-menu time and runtime probe throughput match `v106-accel`/`p2k-accel`
+  within noise. `elfldr-hold` has been removed from this branch (see note above); the no-hold
+  build was verified on the same 14.40 unit (`total_ms=10746`, autoload 8/8, no hang).
+  Previous `v0.1.9-accel` binaries remain at tag `v0.1.9-accel`.
