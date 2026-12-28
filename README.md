@@ -75,8 +75,8 @@ Release tag: [`v1.06-accel`](https://github.com/Ace-Fan/kstuff-ng-14.40-accel/re
 
 | Asset | SHA-256 |
 |---|---|
-| `kstuff-ng-14xx-v106-accel-stable.elf` | `9573b9d03306792ffa3686aec904f781609fec1668245fde33b8462e39bf52ab` |
-| `kstuff-ng-14xx-v106-accel-turbo.elf` | `f3cef3afc5ad980698444402f49082696d5a6c84d1d4a2d5ffec0a67fe0f65d3` |
+| `kstuff-ng-14xx-v106-accel-stable.elf` | `3a43fac153ddfa6e8b485c43d727ab47f0c0557e1247866df2e782b25ed1a83d` |
+| `kstuff-ng-14xx-v106-accel-turbo.elf` | `b5580394c0478a27d39ce72984e5ff2f18e2e27a52567b14ee259ee8aaf40d91` |
 | `kstuff-ng-14xx-v106-accel-v1.06.zip` | `see release notes` |
 
 ---
