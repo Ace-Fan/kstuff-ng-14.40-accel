@@ -155,6 +155,51 @@ class LogDiagnosticsTests(unittest.TestCase):
         rendered = analyze_kstuff_log.format_text(Path("sample.log"), [report])
         self.assertIn("file=0", rendered)
 
+    def test_detects_pr61_s3_reuse_false_shutdown_and_affinity_signatures(self) -> None:
+        sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff6666",
+            "1.1 kstuff-ng: DIAG fwver=0x1442; entering CFI/int3-hook setup",
+            "1.2 kstuff-ng: r0gdb_restore_affinity failed (tid=101 mask=0xea00 err=1)",
+            "2.0 kstuff-ng: DIAG ASLR armed=0 pending=0 arm=12 disarm=12 gp=4 hijacks=1 applied=1",
+            "2.5 kstuff-k: #99 P3 loadable ctx alias id=7 slot_id=9 ctx=0xffff8000",
+            "3.0 kstuff-ng: lifecycle: SHUTDOWN_ON_GOING; closing FPKG readiness and A53 transport",
+            "4.0 kstuff-ng: lifecycle: left SHUTDOWN_ON_GOING; monitor resumed state=500",
+            "5.0 kstuff-ng: fpkg-resume: security_flags bit 0x04 restored",
+            "5.1 kstuff-ng: fpkg-resume: reusing resident FPKG patch",
+            "6.0 [IOD] process_completion: error opc: 0x24, ec: 0x2c, ering: 0x10",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, sample)
+        self.assertEqual(
+            report.aslr_notf_last,
+            {"armed": 0, "pending": 0, "arm": 12, "disarm": 12, "gp": 4, "hijacks": 1, "applied": 1},
+        )
+        codes = {f["code"] for f in report.findings}
+        self.assertEqual(
+            codes,
+            {
+                "r0gdb_restore_affinity_failed",
+                "p3_loadable_ctx_alias",
+                "false_shutdown_on_rest_mode",
+                "s3_reused_resident_patch",
+                "post_wake_a53_eio_storm",
+            },
+        )
+        rendered = analyze_kstuff_log.format_text(Path("sample.log"), [report])
+        self.assertIn("aslr_notf: arm=12 disarm=12 gp=4 hijacks=1 applied=1", rendered)
+
+    def test_benign_p2_unmount_error40_is_not_flagged_as_deadlock(self) -> None:
+        sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff7777",
+            "1.1 kstuff-ng: DIAG fwver=0x1423; entering CFI/int3-hook setup",
+            "2.0 cleanup_a53io_pkg_keys() line=25062 error=-40 0xffffffd8",
+            "2.1 cleanup_a53io_pkg_keys() line=25066 error=-40 0xffffffd8",
+            "2.2 kstuff-ng: DIAG P2 cleanup planted=1 emulated=1 last_fail=0x0",
+            "2.3 umount finished 0",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, sample)
+        codes = {f["code"] for f in report.findings}
+        self.assertNotIn("ppfscleanup_deadlock", codes)
+
 
 if __name__ == "__main__":
     unittest.main()
