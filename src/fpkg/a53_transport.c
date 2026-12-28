@@ -176,6 +176,11 @@ static uint64_t g_transport_opens;
 static uint64_t g_elapsed_ticks;
 static int g_lane0_publication_uncertain;
 static int g_critical_notification_sent;
+static const char *g_last_alias_error = "none";
+
+const char *a53_transport_last_alias_error(void) {
+    return g_last_alias_error ? g_last_alias_error : "none";
+}
 static int direct_lane_layout_supported(void);
 
 void fpkg_critical_notifications_reset(void) {
@@ -2267,12 +2272,15 @@ static int a53_transport_alias_send_1423(
     int fd = -1, kq = -1, result = -1;
     if (have_worker_out)
         *have_worker_out = 0;
+    g_last_alias_error = "none";
     if (!g_initialized || !request ||
         request_size < sizeof(struct deci5s_cmd_hdr) ||
         request_size > 0x1000U ||
         (polled_text && worker_nonce) ||
-        (spin_ms && spin_off > 0x200000U - sizeof(uint32_t)))
+        (spin_ms && spin_off > 0x200000U - sizeof(uint32_t))) {
+        g_last_alias_error = "alias_send invalid args";
         return -1;
+    }
     a53_transport_shutdown();
     original_auth = swap_auth(SYSCORE_AUTH_ID);
     if (open_transport_pair(&fd, &kq) != 0)
@@ -2316,14 +2324,17 @@ static int a53_transport_alias_send_1423(
     if (polled_text || worker_nonce) {
         if (alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF,
                                   polled_text, worker_nonce, worker_out) != 0) {
-            klog_printf("kstuff-ng: fpkg: [!] alias-1423 polled %s reply missing\n",
-                        worker_nonce ? "worker" : "read");
+            g_last_alias_error = worker_nonce ? "polled worker reply missing"
+                                              : "polled read reply missing";
+            klog_printf("kstuff-ng: fpkg: [!] alias-1423 %s\n",
+                        g_last_alias_error);
             goto out;
         }
         if (worker_nonce && worker_out && have_worker_out)
             *have_worker_out = 1;
         if (wait_coredump_task_idle() != 0) {
-            klog_printf("kstuff-ng: fpkg: [!] coredump task did not go idle\n");
+            g_last_alias_error = "coredump task did not go idle";
+            klog_printf("kstuff-ng: fpkg: [!] %s\n", g_last_alias_error);
             goto out;
         }
         result = 0;
@@ -2377,11 +2388,14 @@ static int a53_transport_alias_send_1423(
             if (!reply_complete &&
                 alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF,
                                       1U, 0, NULL) != 0) {
-                klog_printf("kstuff-ng: fpkg: [!] alias-1423 polled race reply missing\n");
+                g_last_alias_error = "polled race reply missing";
+                klog_printf("kstuff-ng: fpkg: [!] alias-1423 %s\n",
+                            g_last_alias_error);
                 goto out;
             }
             if (wait_coredump_task_idle() != 0) {
-                klog_printf("kstuff-ng: fpkg: [!] raced coredump task did not go idle\n");
+                g_last_alias_error = "raced coredump task did not go idle";
+                klog_printf("kstuff-ng: fpkg: [!] %s\n", g_last_alias_error);
                 goto out;
             }
             result = 0;
@@ -2393,6 +2407,8 @@ static int a53_transport_alias_send_1423(
         }
         if (events == 1 && (event.flags & EV_ERROR) == 0)
             result = 0;
+        else
+            g_last_alias_error = "race kevent failed/timeout";
     }
 out:
     if (fd >= 0) {

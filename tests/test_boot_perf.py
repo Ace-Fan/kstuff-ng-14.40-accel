@@ -177,6 +177,8 @@ class BootPerfTests(unittest.TestCase):
         self.assertIn("0x60000ULL,", backend)
         self.assertIn("0x171140ULL,", backend)
         self.assertIn("a53_transport_alias_race_1423_ex(", backend)
+        self.assertIn("a53_transport_last_alias_error()", backend)
+        self.assertIn("fpkg_notify_critical(", backend)
         # race_started must be initialized before any goto restore;
         race_idx = transport.index("int a53_transport_alias_race_1423_ex(")
         race_body = transport[race_idx : transport.index("\nint a53_transport_alias_invoke_worker_1423(", race_idx)]

@@ -33,6 +33,7 @@ void a53_transport_shutdown(void);
 void fpkg_critical_notifications_reset(void);
 int fpkg_has_critical_notification(void);
 void fpkg_notify_critical(const char *format, ...);
+const char *a53_transport_last_alias_error(void);
 
 /* Alias-L2 bootstrap low-level mailbox helpers for 14.00-14.42.  These use
  * the same coredump mailbox initialized by a53_transport_initialize(), never
