@@ -1685,6 +1685,69 @@ static int scan_and_patch_rif_expiry(
     return 0;
 }
 
+/* Every RifMgr ioctl result funnels through one mapping tail beginning with
+ * `mov eax,edi; test edi,edi; js+1; ret; lea ecx,[rax-0x80000000]`. Retail
+ * kernels reject the fake debug-RIF add-on there (StoreRif -> 0x80870003),
+ * so ShellCore never persists the add-on licence and PlayGo never mounts the
+ * DLC. Match the mapping tail by signature on every firmware; force success
+ * only when the signature is unique, so an unknown layout is left alone. */
+static int scan_and_patch_rif_ioctl_result(
+    int pid, uint64_t shellcore_base, uint64_t text_end,
+    uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked)
+{
+    enum { CHUNK = 64 * 1024, OVERLAP = 32, SIG_LEN = 9 };
+    static const unsigned char sig[SIG_LEN] = {
+        0x89, 0xF8, 0x85, 0xFF, 0x78, 0x01, 0xC3, 0x8D, 0x88
+    };
+    if(text_end <= shellcore_base)
+        return -1;
+    size_t scan_size = text_end - shellcore_base;
+    if(scan_size > 32 * 1024 * 1024)
+        scan_size = 32 * 1024 * 1024;
+    unsigned char* buf = mmap(0, CHUNK + OVERLAP,
+                              PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANON, -1, 0);
+    if(buf == MAP_FAILED)
+        return -1;
+
+    uint64_t site = 0;
+    int matches = 0;
+    for(size_t off = 0; off < scan_size; off += CHUNK)
+    {
+        size_t primary = scan_size - off;
+        if(primary > CHUNK)
+            primary = CHUNK;
+        size_t length = primary + OVERLAP;
+        if(off + length > scan_size)
+            length = scan_size - off;
+        if(phys_copyout(buf, shellcore_base + off, length, dmap, cr3))
+            continue;
+        for(size_t i = 0; i + SIG_LEN <= primary; i++)
+        {
+            if(memcmp(buf + i, sig, sizeof(sig)) != 0)
+                continue;
+            matches++;
+            if(!site)
+                site = off + i;
+        }
+    }
+    munmap(buf, CHUNK + OVERLAP);
+    if(!site || matches != 1)
+    {
+        if(matches > 1)
+            klog_printf("kstuff-ng: DIAG RIF ioctl result bypass skipped: %d matches\n", matches);
+        return 0;
+    }
+
+    const uint8_t patch[3] = { 0x31, 0xC0, 0xC3 };
+    if(lock_shellcore_range(pid, shellcore_base + site, sizeof(patch), locked)
+    || phys_copyin(shellcore_base + site, patch, sizeof(patch), dmap, cr3))
+        return -1;
+    klog_printf("kstuff-ng: DIAG RIF ioctl result bypass ShellCore+0x%lx\n",
+                (unsigned long)site);
+    return 0;
+}
+
 static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patches)
 {
     shellcore_patch_failure = 0;
@@ -1729,6 +1792,10 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
     if(scan_and_patch_rif_expiry(pid, shellcore_base, text_end,
                                  dmap, cr3, &locked))
         return shellcore_fpkg_fail("RIF expiry ShellCore patch failed");
+
+    if(scan_and_patch_rif_ioctl_result(pid, shellcore_base, text_end,
+                                       dmap, cr3, &locked))
+        return shellcore_fpkg_fail("RIF ioctl ShellCore patch failed");
 
     for(size_t i = 0; i < n_patches; i++)
     {
