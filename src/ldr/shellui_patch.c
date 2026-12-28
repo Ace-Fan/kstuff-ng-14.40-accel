@@ -19,6 +19,7 @@
 #include "libkernel_getpid.h"
 #include "krw_lock.h"
 #include "shellui_patch.h"
+#include "fpkg_manager.h"
 #include "utils.h"
 
 enum { PID_LOOKUP_ERROR = -2, PID_NOT_FOUND = -1 };
@@ -164,18 +165,10 @@ static int phys_copyin(uint64_t vaddr, const void *src, uint64_t sz, uint64_t dm
     return 0;
 }
 
-#if KSTUFF_KELF_NO_TF
-int kstuff_widen_max_prot(int pid, uint64_t addr, uint64_t len, int prot);
-#endif
-
 static uint64_t kstuff_remote_syscall(int pid, int nr,
                                       uint64_t a0, uint64_t a1, uint64_t a2,
                                       uint64_t a3, uint64_t a4, uint64_t a5) {
     uint64_t args[6] = {a0, a1, a2, a3, a4, a5};
-#if KSTUFF_KELF_NO_TF
-    if (nr == SYS_mprotect)
-        kstuff_widen_max_prot(pid, a0, a1, (int)a2);
-#endif
     return __syscall(KEKCALL_REMOTE_SYSCALL, pid, nr, args);
 }
 
@@ -689,11 +682,13 @@ static bool patch_new_shellui(pid_t pid, pid_t *patched_pid,
                               bool *blocked) {
     if (blocked)
         *blocked = false;
-    if (pid <= 0)
+    if (pid <= 0 || fpkg_manager_shutting_down())
         return false;
-    /* SDK kernel_get_proc and the patch helpers share the FPKG R/W pipe. */
+    /* Check a second time after taking the shared R/W lock. */
     kstuff_krw_lock();
     bool ok = false;
+    if (fpkg_manager_shutting_down())
+        goto out;
     uint64_t proc = kernel_get_proc(pid);
     if (!proc)
         goto out;
@@ -727,6 +722,18 @@ static void *shellui_patch_thread(void *arg) {
     int kq = -1;
 
     while (1) {
+        if (fpkg_manager_shutting_down()) {
+            /* Stop process discovery and remote patching during power-off.
+             * A cancelled shutdown resumes normal watcher operation. */
+            if (kq >= 0) {
+                close(kq);
+                kq = -1;
+            }
+            syscore_pid = -1;
+            retry_until_patched = true;
+            sleep(1);
+            continue;
+        }
         if (kq < 0) {
             kq = kqueue();
             if (kq < 0) {
@@ -774,8 +781,12 @@ static void *shellui_patch_thread(void *arg) {
 
         struct kevent event;
         struct timespec timeout = {1, 0};
-        int nev = kevent(kq, NULL, 0, &event, 1,
-                         (retry_until_patched || retry_checks > 0) ? &timeout : NULL);
+        /* Always bound the wait so power-off can quiesce this watcher.
+         * Do not turn this into periodic ShellUI process discovery: a
+         * timeout without pending retries only checks shutdown state. */
+        int nev = kevent(kq, NULL, 0, &event, 1, &timeout);
+        if (fpkg_manager_shutting_down())
+            continue;
         if (nev < 0) {
             if (errno == EINTR)
                 continue;
@@ -788,6 +799,8 @@ static void *shellui_patch_thread(void *arg) {
         }
 
         if (nev == 0) {
+            if (!retry_until_patched && retry_checks == 0)
+                continue;
             pid_t shellui_pid = find_pid("SceShellUI");
             if (shellui_pid == PID_LOOKUP_ERROR) {
                 retry_until_patched = true;

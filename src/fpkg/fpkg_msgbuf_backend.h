@@ -6,5 +6,6 @@
 
 int fpkg_msgbuf_enable(struct fpkg_patch_transport *transport,
                        uint32_t firmware, enum fpkg_target_type target);
+void fpkg_msgbuf_prefetch_read_1423(void);
 
 #endif

@@ -2,7 +2,7 @@ name: Build and release
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
   release:
     types: [published]
@@ -106,9 +106,60 @@ jobs:
       - name: Verify downloaded payload
         run: cd dist && sha256sum --check kstuff.elf.sha256
 
+      - name: Generate Payload Manager repo.json
+        env:
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+          PUBLISHED_AT: ${{ github.event.release.published_at }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, re, sys
+
+          repo = os.environ["GH_REPO"]
+          tag = os.environ["TAG"]
+          published_at = os.environ.get("PUBLISHED_AT", "")
+
+          with open("dist/kstuff.elf.sha256", "r", encoding="utf-8") as f:
+              checksum = f.read().strip().split()[0].lower()
+
+          if not re.fullmatch(r"[0-9a-f]{64}", checksum):
+              sys.exit(f"Invalid SHA-256 checksum: {checksum!r}")
+
+          if re.match(r"^\d{4}-\d{2}-\d{2}", published_at):
+              last_update = published_at[:10]
+          else:
+              last_update = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+          manifest = {
+              "name": "ElKerninoStuff (kstuff-ng 14.xx)",
+              "icons_url": f"https://raw.githubusercontent.com/{repo}/main/.github/assets/icons.json",
+              "payloads": [
+                  {
+                      "id": "elkerninostuff",
+                      "name": "ElKerninoStuff (kstuff-ng 14.xx)",
+                      "filename": "kstuff.elf",
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/kstuff.elf",
+                      "description": "PS5 14.00-14.42 no-TF continuation of kstuff-ng (FPKG, FSELF, integrated rest-mode handling).",
+                      "version": tag,
+                      "last_update": last_update,
+                      "category": "Kernel Exploit",
+                      "checksum": checksum,
+                      "author": "Fenix46",
+                      "icon_key": "elkerninostuff",
+                      "details_url": f"https://raw.githubusercontent.com/{repo}/main/README.md",
+                      "source": f"https://github.com/{repo}/releases",
+                  }
+              ],
+          }
+
+          with open("dist/repo.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PY
+
       - name: Attach payload to release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" dist/kstuff.elf dist/kstuff.elf.sha256 --clobber
+        run: gh release upload "$TAG" dist/kstuff.elf dist/kstuff.elf.sha256 dist/repo.json --clobber

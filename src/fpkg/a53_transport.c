@@ -20,6 +20,14 @@
 
 #include <ps5/kernel.h>
 #include "utils.h"
+extern void kstuff_p3_log(const char* fmt, ...);
+
+#ifndef KSTUFF_ALIAS_RACE_COPY_SIZE
+#define KSTUFF_ALIAS_RACE_COPY_SIZE 0x171140ULL
+#endif
+_Static_assert(KSTUFF_ALIAS_RACE_COPY_SIZE >= 0x2000ULL &&
+               KSTUFF_ALIAS_RACE_COPY_SIZE <= 0x171140ULL,
+               "alias-1423 race copy window size");
 
 
 #define DECI5S_MAGIC        0x73354450U
@@ -157,7 +165,6 @@ static int parse_read_response(const uint8_t *raw, size_t raw_size,
 extern uint64_t sceKernelReadTsc(void);
 
 static int g_initialized;
-static enum fpkg_target_type g_target = FPKG_TARGET_RETAIL;
 static uint64_t g_mp4sc;
 static uint64_t g_zcn_bar2;
 static uint64_t g_state_addr;
@@ -1404,7 +1411,6 @@ int a53_transport_initialize(const struct a53_transport_options *options) {
     g_persistent = options->persistent;
     g_batch = options->batch;
     g_mixed_io = options->mixed_io;
-    g_target = options->target;
     g_mp4sc = 0;
     if (find_mp4_device() != 0)
         return -1;
@@ -1543,25 +1549,10 @@ int a53_transport_enable_grouped_fpkg(struct fpkg_patch_transport *out,
 #define A53_DMA_SOURCE_OFF 0x4000U
 #define A53_DMA_AUX_SOURCE_OFF 0x5000U
 #define SDBGP_SCAN_SIZE 0x1000U
-#ifndef ALIAS_RACE_GRACE_MS
-#define ALIAS_RACE_GRACE_MS 50U
-#endif
-#ifndef ALIAS_RACE_FIRST_GRACE_MS
-#define ALIAS_RACE_FIRST_GRACE_MS 300U
-#endif
-#ifndef ALIAS_RACE_COPY_SIZE
-#define ALIAS_RACE_COPY_SIZE 0x171140ULL
-#endif
 
 _Static_assert(MSGBUF_DMA_SOURCE_PA ==
                    A53_DMA_BASE_PA + A53_DMA_SOURCE_OFF,
                "A53 DMA source offset");
-
-static int msgbuf_firmware_supported(uint32_t firmware) {
-    return (firmware >= 0x11600000U && firmware <= 0x13600000U) ||
-           firmware == 0x14000000U || firmware == 0x14100000U ||
-           firmware == 0x14200000U || firmware == 0x14220000U;
-}
 
 static int direct_lane_layout_supported(void) {
     if (!g_initialized)
@@ -1968,235 +1959,6 @@ static int msgbuf_read_mdsr_fields(uint64_t address, uint64_t *offset,
     return 0;
 }
 
-int a53_transport_msgbuf_wait_quiet(void) {
-    enum { MAX_READS = 15, QUIET_READS = 3, QUIET_INTERVAL_US = 1000000 };
-    const uint64_t magic = 0xcbb3d18a1aa5daefULL;
-    uint64_t oberon = 0, magic_600 = 0, magic_700 = 0, magic_780 = 0;
-    if (!g_mp4sc ||
-        kread64_checked(g_mp4sc + 0x180, &oberon) != 0 ||
-        (oberon >> 40) != 0xffffffULL ||
-        oberon > UINT64_MAX - 0x780008ULL ||
-        kread64_checked(oberon + 0x700000, &magic_700) != 0 ||
-        kread64_checked(oberon + 0x780000, &magic_780) != 0)
-        return -1;
-    uint64_t ds = 0;
-    if (magic_700 == magic && magic_780 == magic)
-        ds = oberon + 0x700000;
-    else if (magic_700 == magic &&
-             kread64_checked(oberon + 0x600000, &magic_600) == 0 &&
-             magic_600 == magic)
-        ds = oberon + 0x600000;
-    if (!ds)
-        return -1;
-
-    const uint64_t fields = ds + 0x208;
-    uint64_t offset, size, last, count;
-    if (msgbuf_read_mdsr_fields(fields, &offset, &size, &last, &count) != 0 ||
-        offset > 0x10000ULL || size == 0 || size > 0x1000000ULL ||
-        last > size || count != 0)
-        return -1;
-
-    klog_printf("kstuff-ng: fpkg: Waiting for %u unchanged MDSR reads\n", QUIET_READS);
-    unsigned quiet_reads = 0;
-    /* The initial snapshot above is read 1 of MAX_READS. */
-    for (unsigned read = 2; read <= MAX_READS; read++) {
-        usleep(QUIET_INTERVAL_US);
-        uint64_t next_offset, next_size, next_last, next_count;
-        if (msgbuf_read_mdsr_fields(fields, &next_offset, &next_size,
-                                   &next_last, &next_count) != 0 ||
-            next_offset > 0x10000ULL || next_size == 0 ||
-            next_size > 0x1000000ULL || next_last > next_size ||
-            next_count != 0)
-            return -1;
-        if (next_offset == offset && next_size == size && next_last == last) {
-            if (++quiet_reads == QUIET_READS)
-                return 0;
-        } else {
-            quiet_reads = 0;
-            klog_printf("kstuff-ng: fpkg: MDSR changed at read %u/%u: "
-                   "offset=0x%llx->0x%llx size=0x%llx->0x%llx "
-                   "last=0x%llx->0x%llx\n",
-                   read, MAX_READS,
-                   (unsigned long long)offset,
-                   (unsigned long long)next_offset,
-                   (unsigned long long)size,
-                   (unsigned long long)next_size,
-                   (unsigned long long)last,
-                   (unsigned long long)next_last);
-        }
-        offset = next_offset;
-        size = next_size;
-        last = next_last;
-    }
-    klog_printf("kstuff-ng: fpkg: [!] MDSR did not stabilize after %u reads\n", MAX_READS);
-    return -1;
-}
-
-int a53_transport_msgbuf_read_window(uint32_t firmware, uint64_t address,
-                                     void *out, uint32_t size) {
-    enum { DS_VA = 0x88700000U, PACKET_SIZE = 0x7f98U,
-           PAYLOAD_OFF = 0x8000U, SCRATCH_OFF = 0x10000U };
-    _Static_assert(PACKET_SIZE + MSGBUF_DECI_PREFIX_SIZE == PAYLOAD_OFF,
-                   "GET_MSGBUF read response layout");
-    const uint64_t magic = 0xcbb3d18a1aa5daefULL;
-    const int fw1160 = firmware == 0x11600000U;
-    const struct fpkg_msgbuf_address_profile *profile =
-        fpkg_msgbuf_address_profile_for(firmware, g_target);
-    if (!profile)
-        return -1;
-    const uint64_t data_va = profile->dispatch_entry_va & ~0xfffULL;
-    const uint64_t table_publish_pa = data_va +
-        (fw1160 ? MSGBUF_NEW_TABLE_PUBLISH_OFF_1160 :
-                  MSGBUF_NEW_TABLE_PUBLISH_OFF_1200) + 0x87f00000ULL;
-    uint64_t dma_size = 0;
-    if (!g_initialized || !out || !size || size > 0x3000U ||
-        !msgbuf_firmware_supported(firmware) ||
-        address > UINT64_MAX - size)
-        return -1;
-    /* This reader serves only the dispatch snapshot; keep the DMA landing
-     * beyond its bounded response. */
-    if (address != table_publish_pa - MSGBUF_NEW_TABLE_SNAPSHOT_PREFIX ||
-        size != MSGBUF_NEW_TABLE_SNAPSHOT_SIZE) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF read 0x%llx+0x%x has no safe landing\n",
-               (unsigned long long)address, size);
-        return -1;
-    }
-    const uint64_t landing = data_va + MSGBUF_NEW_TABLE_READ_LANDING_OFF +
-                             0x87f00000ULL;
-    const uint64_t wanted = landing - address;
-    const int dma_read = kread64_checked(g_size_slot, &dma_size);
-    if (wanted > 0x10000U || dma_read != 0 ||
-        dma_size < PAYLOAD_OFF + wanted + 0x100U) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF read bounds: wanted=0x%llx "
-               "dma_rc=%d dma_size=0x%llx\n",
-               (unsigned long long)wanted, dma_read,
-               (unsigned long long)dma_size);
-        return -1;
-    }
-
-    uint64_t oberon = 0, magic_600 = 0, magic_700 = 0, magic_780 = 0;
-    if (!g_mp4sc || kread64_checked(g_mp4sc + 0x180, &oberon) != 0 ||
-        (oberon >> 40) != 0xffffffULL ||
-        oberon > UINT64_MAX - 0x780008ULL)
-        return -1;
-    const int read_700 = kread64_checked(oberon + 0x700000, &magic_700);
-    const int read_780 = kread64_checked(oberon + 0x780000, &magic_780);
-    int read_600 = -1;
-    uint64_t ds = 0;
-    if (read_700 == 0 && read_780 == 0 &&
-        magic_700 == magic && magic_780 == magic)
-        ds = oberon + 0x700000;
-    else if (read_700 == 0 && magic_700 == magic &&
-             (read_600 = kread64_checked(oberon + 0x600000,
-                                         &magic_600)) == 0 &&
-             magic_600 == magic)
-        ds = oberon + 0x600000;
-    if (!ds) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF read MDSR layout mismatch\n");
-        return -1;
-    }
-    const uint64_t fields = ds + 0x208U;
-    const uint64_t ds_va = DS_VA;
-    uint64_t saved_offset, saved_size, saved_last, count;
-    uint64_t observed_offset, observed_size, observed_last;
-    if (msgbuf_read_mdsr_fields(fields, &saved_offset, &saved_size,
-                               &saved_last, &count) != 0 ||
-        saved_offset > 0x10000ULL || !saved_size ||
-        saved_size > 0x1000000ULL || saved_last > saved_size || count != 0) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF read MDSR fields are not safe to arm\n");
-        return -1;
-    }
-    if (dma_size < SCRATCH_OFF + 0x1000U ||
-        saved_last > dma_size - SCRATCH_OFF - 0x1000U ||
-        wanted > dma_size - SCRATCH_OFF - 0x1000U) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF read scratch bounds: wanted=0x%llx "
-               "saved_last=0x%llx dma_size=0x%llx\n",
-               (unsigned long long)wanted,
-               (unsigned long long)saved_last,
-               (unsigned long long)dma_size);
-        return -1;
-    }
-    uint8_t *response = malloc(MSGBUF_DECI_PREFIX_SIZE + size);
-    if (!response)
-        return -1;
-    const uint64_t offset = address - ds_va;
-    const uint64_t scratch_offset =
-        (uint64_t)(A53_DMA_BASE_PA + SCRATCH_OFF) - ds_va;
-    const uint64_t ring_size = 0x10000000ULL;
-    int restored_offset, restored_size, restored_last, restored_scratch;
-    int result = -1;
-    /* Keep logger writes inside a disposable DMA page while switching the
-     * cursor. Only point it at EL3 memory once the safe landing is armed. */
-    if (kernel_copyin(&scratch_offset, fields, 8) != 0 ||
-        kernel_copyin(&ring_size, fields + 8, 8) != 0 ||
-        kernel_copyin(&wanted, fields + 0x10, 8) != 0 ||
-        kernel_copyin(&offset, fields, 8) != 0 ||
-        msgbuf_read_mdsr_fields(fields, &observed_offset, &observed_size,
-                               &observed_last, NULL) != 0 ||
-        observed_offset != offset || observed_size != ring_size ||
-        observed_last != wanted) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF read MDSR arm failed\n");
-        goto restore;
-    }
-    struct {
-        struct deci5s_cmd_hdr header;
-        struct sdbgp_read_command command;
-    } packet;
-    _Static_assert(sizeof(packet) == 0x60U,
-                   "GET_MSGBUF lane0 read request ABI");
-    memset(&packet, 0, sizeof(packet));
-    initialize_outer(&packet.header, sizeof(packet), 1);
-    packet.header.header.packet_size = PACKET_SIZE;
-    packet.command.common.self_size = sizeof(packet.command);
-    packet.command.common.total_size = sizeof(packet.command);
-    packet.command.common.type = SDBGP_GET_MSGBUF;
-    uint64_t buffer = 0;
-    if (send_sdbgp_packet(&packet, sizeof(packet),
-                            NULL, 0, 0, 0,
-                            &buffer, NULL, 0, 0) != 0 || !buffer) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF safe-window read command failed\n");
-        goto restore;
-    }
-    struct deci5s_cmd_hdr response_header;
-    uint32_t text_size;
-    if (kernel_copyout(buffer + PACKET_SIZE, response,
-                       MSGBUF_DECI_PREFIX_SIZE + size) != 0) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF safe-window response copy failed\n");
-        goto restore;
-    }
-    memcpy(&response_header, response, sizeof(response_header));
-    if (response_header.header.magic != DECI5S_MAGIC) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF safe-window response header failed\n");
-        goto restore;
-    }
-    memcpy(&text_size, response + 0x60, sizeof(text_size));
-    if (text_size < wanted || text_size > wanted + 0x1000U) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF safe-window response body failed\n");
-        goto restore;
-    }
-    memcpy(out, response + MSGBUF_DECI_PREFIX_SIZE, size);
-    result = 0;
-restore:
-    restored_scratch = kernel_copyin(&scratch_offset, fields, 8);
-    restored_last = kernel_copyin(&saved_last, fields + 0x10, 8);
-    restored_size = kernel_copyin(&saved_size, fields + 8, 8);
-    restored_offset = kernel_copyin(&saved_offset, fields, 8);
-    if (restored_scratch != 0 || restored_offset != 0 ||
-        restored_size != 0 || restored_last != 0 ||
-        msgbuf_read_mdsr_fields(fields, &observed_offset, &observed_size,
-                               &observed_last, NULL) != 0 ||
-        observed_offset != saved_offset || observed_size != saved_size ||
-        observed_last != saved_last) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF read MDSR restoration failed\n");
-        fpkg_notify_critical(
-            "[!] CRITICAL FPKG install error: GET_MSGBUF MDSR state "
-            "could not be restored; reboot before another attempt");
-        result = -1;
-    }
-    free(response);
-    return result;
-}
-
 struct msgbuf_mdsr_state {
     uint64_t fields;
     uint64_t ds_va;
@@ -2216,24 +1978,6 @@ static int msgbuf_mdsr_snapshot(struct msgbuf_mdsr_state *state,
         state->saved_last > state->saved_size || count != 0 ||
         dma_size < 0x14000U + 0x1000U ||
         state->saved_last > dma_size - 0x14000U - 0x1000U)
-        return -1;
-    return 0;
-}
-
-static int msgbuf_mdsr_arm(const struct msgbuf_mdsr_state *state,
-                           uint64_t source_pa, uint64_t requested) {
-    const uint64_t offset = source_pa - state->ds_va;
-    const uint64_t scratch_offset = (A53_DMA_BASE_PA + 0x14000ULL) - state->ds_va;
-    const uint64_t ring_size = 0x10000000ULL;
-    uint64_t observed_offset, observed_size, observed_last;
-    if (kernel_copyin(&scratch_offset, state->fields, 8) != 0 ||
-        kernel_copyin(&ring_size, state->fields + 8, 8) != 0 ||
-        kernel_copyin(&requested, state->fields + 0x10, 8) != 0 ||
-        kernel_copyin(&offset, state->fields, 8) != 0 ||
-        msgbuf_read_mdsr_fields(state->fields, &observed_offset,
-                               &observed_size, &observed_last, NULL) != 0 ||
-        observed_offset != offset || observed_size != ring_size ||
-        observed_last != requested)
         return -1;
     return 0;
 }
@@ -2258,361 +2002,6 @@ static int msgbuf_mdsr_restore(const struct msgbuf_mdsr_state *state) {
         return -1;
     return 0;
 }
-
-int a53_transport_msgbuf_far_write(uint32_t firmware, uint64_t target,
-                                   const void *source, uint32_t source_size,
-                                   uint32_t read_size) {
-    enum { DS_VA = 0x88700000U, DMA_BUFFER_BOUND = 0x80a8U };
-    _Static_assert(((uint64_t)MSGBUF_DMA_SOURCE_PA -
-                    0x88700000ULL) == 0xffffffffef904000ULL,
-                   "GET_MSGBUF MDSR source offset must wrap in 64 bits");
-    const uint64_t magic = 0xcbb3d18a1aa5daefULL;
-    const struct fpkg_msgbuf_address_profile *profile =
-        fpkg_msgbuf_address_profile_for(firmware, g_target);
-    const uint64_t expected_target = profile ?
-        profile->worker_va + 0x87f00000ULL : 0;
-    if (!profile || !msgbuf_firmware_supported(firmware) ||
-        /* 14.20 measured: reads work but far-writes never reach the A53,
-         * same closed aperture as 14.23 — 14.20/14.22 install via alias-L2. */
-        firmware > 0x14100000U ||
-        target != expected_target ||
-        target < MSGBUF_DECI_PREFIX_SIZE ||
-        target + source_size > ((expected_target + 0xfffU) & ~0xfffULL)) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF landing exceeds the verified page tail\n");
-        return -2;
-    }
-    uint64_t oberon = 0, magic_600 = 0, magic_700 = 0, magic_780 = 0;
-    if (!g_initialized || !g_mp4sc ||
-        kread64_checked(g_mp4sc + 0x180, &oberon) != 0 ||
-        (oberon >> 40) != 0xffffffULL ||
-        oberon > UINT64_MAX - 0x780008ULL) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF Oberon window preflight failed\n");
-        return -2;
-    }
-    /* The MP4 driver supplies the host mapping. The A53 MM_MDSR VA stays
-     * 0x88700000, but the host window is not necessarily dmap+0x60700000.
-     * Confirm both MDSR headers before choosing either known layout. */
-    int read_700 = kread64_checked(oberon + 0x700000, &magic_700);
-    int read_780 = kread64_checked(oberon + 0x780000, &magic_780);
-    int read_600 = -1;
-    uint64_t ds;
-    if (read_700 == 0 && read_780 == 0 &&
-        magic_700 == magic && magic_780 == magic)
-        ds = oberon + 0x700000;
-    else if (read_700 == 0 && magic_700 == magic &&
-             (read_600 = kread64_checked(oberon + 0x600000,
-                                         &magic_600)) == 0 &&
-             magic_600 == magic)
-        ds = oberon + 0x600000;
-    else {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF MDSR layout mismatch: oberon=0x%llx "
-               "+600=%d/0x%llx +700=%d/0x%llx +780=%d/0x%llx\n",
-               (unsigned long long)oberon,
-               read_600, (unsigned long long)magic_600,
-               read_700, (unsigned long long)magic_700,
-               read_780, (unsigned long long)magic_780);
-        return -2;
-    }
-    uint64_t dma_size;
-    struct {
-        struct deci5s_cmd_hdr header;
-        struct sdbgp_read_command command;
-    } packet;
-    const uint64_t payload_offset = A53_DMA_BASE_PA + 0x68U;
-    if (!source || source_size != MSGBUF_WORKER_UPLOAD_SIZE ||
-        read_size != MSGBUF_WORKER_UPLOAD_SIZE ||
-        target <= payload_offset ||
-        target - payload_offset > UINT32_MAX ||
-        kread64_checked(g_size_slot, &dma_size) != 0 ||
-        dma_size < DMA_BUFFER_BOUND) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF upload parameters rejected\n");
-        return -2;
-    }
-    struct msgbuf_mdsr_state mdsr = {
-        .fields = ds + 0x208,
-        .ds_va = DS_VA,
-    };
-    if (msgbuf_mdsr_snapshot(&mdsr, dma_size) != 0) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF MDSR fields are not safe to arm\n");
-        return -2;
-    }
-    int result = -1;
-    if (msgbuf_mdsr_arm(&mdsr, MSGBUF_DMA_SOURCE_PA, read_size) != 0) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF MDSR arm failed\n");
-        goto restore;
-    }
-    memset(&packet, 0, sizeof(packet));
-    initialize_outer(&packet.header, sizeof(packet), 1);
-    packet.command.common.self_size = sizeof(packet.command);
-    packet.command.common.total_size = sizeof(packet.command);
-    packet.command.common.type = SDBGP_GET_MSGBUF;
-    /* The caller requires the host completion event before publishing a branch. */
-    packet.header.header.packet_size = (uint32_t)(target - payload_offset);
-    result = send_sdbgp_packet(&packet, sizeof(packet), source, source_size,
-                                 0, 1, NULL, NULL, 0, 0);
-restore:
-    if (msgbuf_mdsr_restore(&mdsr) != 0) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF MDSR restoration failed\n");
-        fpkg_notify_critical("[!] CRITICAL FPKG install error: GET_MSGBUF worker "
-                            "upload left MDSR state uncertain");
-        result = -1;
-    }
-    return result;
-}
-
-static int msgbuf_publish_data_on_lane(uint32_t firmware, uint64_t data_pa,
-                                       const void *source, uint32_t size) {
-    enum { WRAPPER_SIZE = 0x40U, PROBE_PAYLOAD_OFF = 0x20000U };
-    const uint64_t magic = 0xcbb3d18a1aa5daefULL;
-    const uint64_t source_pa = A53_DMA_BASE_PA + 0x10000ULL;
-    const struct fpkg_msgbuf_address_profile *profile =
-        fpkg_msgbuf_address_profile_for(firmware, g_target);
-    if (!profile)
-        return -2;
-    /* Publish through lane0, the same lane that stages the worker. */
-    const int lane1 = 0;
-    const uint64_t expected_pa =
-        (profile->dispatch_entry_va & ~0xfffULL) +
-          (firmware == 0x11600000U ?
-           MSGBUF_NEW_TABLE_PUBLISH_OFF_1160 :
-           MSGBUF_NEW_TABLE_PUBLISH_OFF_1200) + 0x87f00000ULL;
-    const uint32_t expected_size = MSGBUF_NEW_TABLE_PUBLISH_SIZE;
-    uint64_t buffer, dma_size, oberon;
-    uint64_t magic_600, magic_700, magic_780;
-    if (!g_initialized ||
-        !source ||
-        !msgbuf_firmware_supported(firmware) ||
-        data_pa != expected_pa || size != expected_size ||
-        kread64_checked(g_buffer_slot, &buffer) != 0 ||
-        kread64_checked(g_size_slot, &dma_size) != 0 ||
-        dma_size < PROBE_PAYLOAD_OFF + size + 0x100U ||
-        (buffer >> 40) != 0xffffffULL || (buffer & 0xfffffULL) != 0 ||
-        !g_mp4sc || kread64_checked(g_mp4sc + 0x180, &oberon) != 0 ||
-        (oberon >> 40) != 0xffffffULL ||
-        oberon > UINT64_MAX - 0x780008ULL)
-        return -2;
-    if (kread64_checked(oberon + 0x700000, &magic_700) != 0 ||
-        kread64_checked(oberon + 0x780000, &magic_780) != 0)
-        return -2;
-    uint64_t ds = 0;
-    if (magic_700 == magic && magic_780 == magic)
-        ds = oberon + 0x700000;
-    else if (magic_700 == magic &&
-             kread64_checked(oberon + 0x600000, &magic_600) == 0 &&
-             magic_600 == magic)
-        ds = oberon + 0x600000;
-    if (!ds)
-        return -2;
-    struct msgbuf_mdsr_state mdsr = {
-        .fields = ds + (lane1 ? 0x80000U : 0U) + 0x208,
-        .ds_va = lane1 ? 0x88780000ULL : 0x88700000ULL,
-    };
-    if (msgbuf_mdsr_snapshot(&mdsr, dma_size) != 0) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF lane%d MDSR fields are not safe to arm\n", lane1);
-        return -2;
-    }
-    int result = -2;
-    if (msgbuf_mdsr_arm(&mdsr, source_pa, size) != 0) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF lane%d publication MDSR arm failed\n", lane1);
-        goto restore;
-    }
-    struct {
-        uint32_t outer[WRAPPER_SIZE / 4U];
-        struct deci5s_cmd_hdr header;
-        struct sdbgp_read_command command;
-    } publication;
-    _Static_assert(sizeof(publication) == 0xa0U,
-                   "GET_MSGBUF lane publication storage ABI");
-    memset(&publication, 0, sizeof(publication));
-    if (lane1) {
-        publication.outer[0] = DECI5S_MAGIC;
-        publication.outer[1] = 0x28U;
-        publication.outer[2] = 0x28U;
-        publication.outer[0x30U / 4U] = 0x11U;
-    }
-    initialize_outer(&publication.header,
-                     sizeof(publication) - WRAPPER_SIZE, 1);
-    publication.header.header.packet_size =
-        (uint32_t)(data_pa - MSGBUF_DECI_PREFIX_SIZE -
-                   (lane1 ? WRAPPER_SIZE : 0U) - A53_DMA_BASE_PA);
-    publication.command.common.self_size = sizeof(publication.command);
-    publication.command.common.total_size = sizeof(publication.command);
-    publication.command.common.type = SDBGP_GET_MSGBUF;
-    result = send_sdbgp_packet_ex((uint8_t *)&publication +
-                                        (lane1 ? 0U : WRAPPER_SIZE),
-                                    sizeof(publication) -
-                                        (lane1 ? 0U : WRAPPER_SIZE),
-                                    source, size, lane1, 1, NULL, NULL, 0, 0,
-                                    0x10000U, 0, 0);
-restore:
-    if (msgbuf_mdsr_restore(&mdsr) != 0) {
-        fpkg_notify_critical("[!] CRITICAL FPKG install error: GET_MSGBUF data "
-                            "publication left MDSR state uncertain");
-        result = -1;
-    }
-    return result;
-}
-
-int a53_transport_msgbuf_publish_data(uint32_t firmware, uint64_t data_pa,
-                                      const void *source, uint32_t size) {
-    return msgbuf_publish_data_on_lane(firmware, data_pa, source, size);
-}
-
-
-struct fpkg_backtrace_packet {
-    uint32_t outer[16];
-    struct deci5s_cmd_hdr header;
-    struct sdbgp_read_command command;
-    uint64_t reserved;
-};
-_Static_assert(sizeof(struct fpkg_backtrace_packet) == 0xa8,
-               "GET_BACKTRACE request ABI");
-_Static_assert(sizeof(struct fpkg_backtrace_packet) +
-                   sizeof(struct fpkg_bootstrap_deci_plan) +
-                   MSGBUF_NEW_TABLE_SNAPSHOT_SIZE +
-                   sizeof(struct deci5s_cmd_hdr) + 0x28U <=
-                   SDBGP_SCAN_SIZE,
-               "GET_BACKTRACE request and response fit the DECI aperture");
-
-static struct fpkg_backtrace_packet *build_backtrace_packet(
-        const void *plan, uint32_t plan_size) {
-    if (!plan || plan_size < sizeof(struct fpkg_bootstrap_deci_plan) ||
-        plan_size > SDBGP_SCAN_SIZE - sizeof(struct fpkg_backtrace_packet) -
-                    sizeof(struct deci5s_cmd_hdr) - 0x28U)
-        return NULL;
-    struct fpkg_backtrace_packet *packet =
-        calloc(1, sizeof(*packet) + plan_size);
-    if (!packet)
-        return NULL;
-    packet->outer[0] = DECI5S_MAGIC;
-    packet->outer[1] = 0x28U;
-    packet->outer[2] = 0x28U;
-    packet->outer[0x30U / 4U] = 0x11U;
-    initialize_outer(&packet->header,
-                     sizeof(*packet) - 0x40U + plan_size, 1);
-    packet->command.common.self_size = sizeof(packet->command) +
-                                        sizeof(packet->reserved);
-    packet->command.common.total_size =
-        packet->command.common.self_size + plan_size;
-    packet->command.common.type = SDBGP_GET_BACKTRACE;
-    memcpy(packet + 1, plan, plan_size);
-    return packet;
-}
-
-static int read_worker_deci_result(uint64_t buffer, uint32_t request_size,
-                                   uint64_t nonce,
-                                   struct fpkg_bootstrap_worker_result *out) {
-    enum { WORKER_RESPONSE_SIZE = sizeof(struct sdbgp_command) +
-                                  sizeof(struct fpkg_bootstrap_deci_result) };
-    uint8_t raw[SDBGP_SCAN_SIZE];
-    struct sdbgp_response_view view;
-    struct sdbgp_command response;
-    size_t response_off = 0;
-    if (!buffer || !out ||
-        request_size > sizeof(raw) - sizeof(struct deci5s_cmd_hdr) -
-                       WORKER_RESPONSE_SIZE)
-        return -1;
-    const size_t response_cap = sizeof(raw) - request_size;
-    if (kernel_copyout(buffer + request_size, raw, response_cap) != 0 ||
-        locate_sdbgp_response(raw, response_cap, 0, 0, 1,
-                              &view) != 0 ||
-        find_response_command(raw, &view, 0, SDBGP_RES_GET_BACKTRACE,
-                              &response_off, &response) != 0 ||
-        response.packet_no != 0 || response.flags != 0)
-        return -1;
-
-    /* Stock GET_BACKTRACE reserves an extra 0x18-byte body before its stack
-     * frames. The worker returns exactly WORKER_RESPONSE_SIZE bytes. The
-     * caller also requires a completed transport before retrying. */
-    if (response.total_size >= WORKER_RESPONSE_SIZE + 0x18U &&
-        response.self_size <= WORKER_RESPONSE_SIZE) {
-        uint64_t response_nonce;
-        memcpy(&response_nonce, raw + response_off +
-               sizeof(struct sdbgp_command), sizeof(response_nonce));
-        return response_nonce == nonce ? -1 : 1;
-    }
-    if (response.self_size != WORKER_RESPONSE_SIZE ||
-        response.total_size != WORKER_RESPONSE_SIZE)
-        return -1;
-    struct fpkg_bootstrap_deci_result deci;
-    memcpy(&deci, raw + response_off + sizeof(struct sdbgp_command),
-           sizeof(deci));
-    /* A worker-sized response without its marker may be an interrupted
-     * worker. Only the longer stock response permits a second invocation. */
-    return fpkg_bootstrap_decode_deci_result(&deci, nonce, out);
-}
-
-static int invoke_backtrace_on_core(
-        uint32_t firmware, const void *plan, uint32_t plan_size,
-        uint64_t nonce, struct fpkg_bootstrap_worker_result *out, int core1,
-        int write_backend) {
-    if (!out || (!write_backend && !msgbuf_firmware_supported(firmware)))
-        return -1;
-    memset(out, 0, sizeof(*out));
-    struct fpkg_backtrace_packet *packet =
-        build_backtrace_packet(plan, plan_size);
-    if (!packet)
-        return -1;
-    void *request = core1 ? (void *)packet : (void *)&packet->header;
-    const uint32_t request_size = sizeof(*packet) + plan_size -
-                                  (core1 ? 0U : 0x40U);
-    uint64_t buffer = 0;
-    const int sent = send_sdbgp_packet_ex(
-        request, request_size, NULL, 0, core1, 0, &buffer,
-        NULL, 0, write_backend && core1, 0, !write_backend, !core1);
-    const int decoded = sent == 0 ?
-        read_worker_deci_result(buffer, request_size, nonce, out) : -1;
-    free(packet);
-    if (sent == 0 && decoded == 0)
-        return 0;
-    if (sent == 0 && decoded == 1)
-        return 1;
-    klog_printf("kstuff-ng: fpkg: [!] GET_BACKTRACE DECI worker result "
-                "unconfirmed: lane=%d transport=%d decoded=%d; reboot required\n",
-                core1, sent, decoded);
-    return -1;
-}
-
-static int invoke_backtrace_pair(
-        uint32_t firmware, const void *plan, uint32_t plan_size,
-        uint64_t nonce, struct fpkg_bootstrap_worker_result *out,
-        enum a53_core_lane *executed_lane, int write_backend) {
-    int result = invoke_backtrace_on_core(
-        firmware, plan, plan_size, nonce, out, 1, write_backend);
-    if (result == 0 && executed_lane)
-        *executed_lane = A53_CORE_LANE1;
-    if (result != 1)
-        return result;
-    klog_printf("kstuff-ng: fpkg: [!] GET_BACKTRACE stock response on lane1; "
-                "retrying worker on lane0\n");
-    result = invoke_backtrace_on_core(
-        firmware, plan, plan_size, nonce, out, 0, write_backend);
-    if (result == 0 && executed_lane)
-        *executed_lane = A53_CORE_LANE0;
-    return result;
-}
-
-int a53_transport_msgbuf_invoke_backtrace(
-        uint32_t firmware, const void *plan, uint32_t plan_size,
-        uint64_t nonce, struct fpkg_bootstrap_worker_result *out,
-        enum a53_core_lane *executed_lane) {
-    return invoke_backtrace_pair(firmware, plan, plan_size, nonce, out,
-                                 executed_lane, 0);
-}
-
-int a53_transport_write_worker_invoke(const void *plan,
-                                      uint32_t plan_size,
-                                      struct fpkg_bootstrap_worker_result *out,
-                                      enum a53_core_lane *executed_lane) {
-    if (!plan || plan_size != sizeof(struct fpkg_bootstrap_deci_plan))
-        return -1;
-    return invoke_backtrace_pair(
-        0, plan, plan_size,
-        ((const struct fpkg_bootstrap_deci_plan *)plan)->nonce, out,
-        executed_lane, 1);
-}
-
-
 
 /* -------------------------------------------------------------------------
  * 14.23 alias-L2 bootstrap helpers.
@@ -2682,9 +2071,63 @@ int a53_transport_alias_dma_write_1423(uint32_t offset, const void *src,
     return kernel_copyin(src, buffer + offset, size) == 0 ? 0 : -1;
 }
 
-int a53_transport_alias_send_1423(const void *request, uint32_t request_size,
-                                  uint32_t spin_off, uint32_t spin_val,
-                                  uint32_t spin_ms) {
+enum {
+    MP4_STATE_OFF = 0x4ec,
+    MP4_TASK_PENDING_OFF = 0x6e8,
+    MP4_TASK_CONTEXT_OFF = 0x6f8,
+};
+
+/* The kernel's coredump task lives in the MP4 softc. With state bit 0x10 clear
+ * it sleeps 1 s before notifying us; with it set it returns at once. */
+static int coredump_task_layout_known(void) {
+    uint64_t context = 0;
+    return g_state_addr == g_mp4sc + MP4_STATE_OFF &&
+           kread64_checked(g_mp4sc + MP4_TASK_CONTEXT_OFF, &context) == 0 &&
+           context == g_mp4sc;
+}
+
+/* FINISH zeroes the state, and a task still queued then would start a new
+ * coredump, so require the queue to stay empty first. */
+static int wait_coredump_task_idle(void) {
+    enum { IDLE_MS = 100, MAX_MS = 2000 };
+    for (int idle = 0, total = 0; total < MAX_MS; ++total) {
+        uint32_t pending = 0;
+        if (kread32_checked(g_mp4sc + MP4_TASK_PENDING_OFF, &pending) != 0)
+            return -1;
+        idle = (pending & 0xffffU) ? 0 : idle + 1;
+        if (idle == IDLE_MS)
+            return 0;
+        usleep(1000);
+    }
+    return -1;
+}
+
+/* Size of a GET_MSGBUF reply without text. The A53 writes the reply header last,
+ * after every command in the request has run. */
+#define ALIAS_1423_EMPTY_REPLY_SIZE 0x68U
+
+static int alias_1423_wait_msgbuf_reply(uint64_t reply, uint32_t min_text) {
+    enum { MAX_MS = 15000 };
+    for (int elapsed = 0; elapsed < MAX_MS; ++elapsed) {
+        uint32_t magic = 0, packet_size = 0, text_size = 0;
+        if (kread32_checked(reply, &magic) != 0 ||
+            kread32_checked(reply + 8, &packet_size) != 0 ||
+            kread32_checked(reply + 0x60, &text_size) != 0)
+            return -1;
+        if (magic == DECI5S_MAGIC && text_size >= min_text &&
+            packet_size == ALIAS_1423_EMPTY_REPLY_SIZE + round_up_8(text_size))
+            return 0;
+        usleep(1000);
+    }
+    return -1;
+}
+
+/* polled_text: minimum GET_MSGBUF text size to poll for, or 0 to wait for the kernel's event. */
+static int a53_transport_alias_send_1423(const void *request,
+                                         uint32_t request_size,
+                                         uint32_t spin_off, uint32_t spin_val,
+                                         uint32_t spin_ms,
+                                         uint32_t polled_text) {
     uint64_t started = sceKernelReadTsc();
     uint64_t buffer = 0, iommu = 0, raw_size = 0, original_auth;
     uint32_t sequence = 0, command = 0;
@@ -2698,7 +2141,13 @@ int a53_transport_alias_send_1423(const void *request, uint32_t request_size,
     original_auth = swap_auth(SYSCORE_AUTH_ID);
     if (open_transport_pair(&fd, &kq) != 0)
         goto out;
-    if (kwrite32(g_state_addr, ~0x10U) != 0 ||
+    if ((polled_text || spin_ms) && !coredump_task_layout_known()) {
+        klog_printf("kstuff-ng: fpkg: coredump task layout unknown; waiting for the kernel event\n");
+        polled_text = 0;
+    }
+    const int use_polled = (polled_text != 0 || spin_ms != 0) &&
+                           coredump_task_layout_known();
+    if (kwrite32(g_state_addr, use_polled ? ~0U : ~0x10U) != 0 ||
         kwrite32(g_flags_addr, 0x210U) != 0 ||
         kread64_checked(g_buffer_slot, &buffer) != 0 ||
         kread64_checked(g_iommu_slot, &iommu) != 0 ||
@@ -2712,7 +2161,11 @@ int a53_transport_alias_send_1423(const void *request, uint32_t request_size,
         goto out;
     sequence++;
     command = (MP4_COREDUMP_CMD & 0xfffff000U) | (sequence & 0xffU);
-    if (kernel_copyin(request, buffer, request_size) != 0)
+    /* The previous reply's header must not pass for this one. */
+    const uint8_t no_reply[sizeof(struct deci5s_cmd_hdr)] = {0};
+    if (kernel_copyin(no_reply, buffer + ALIAS_1423_RESP_OFF,
+                      sizeof(no_reply)) != 0 ||
+        kernel_copyin(request, buffer, request_size) != 0)
         goto out;
     if (kwrite32(g_zcn_bar2 + 0xf7000, (uint32_t)(iommu >> 32)) != 0 ||
         kwrite32(g_zcn_bar2 + 0xf8000, (uint32_t)iommu) != 0 ||
@@ -2721,50 +2174,81 @@ int a53_transport_alias_send_1423(const void *request, uint32_t request_size,
         kwrite32(g_mp4sc + 0x164, command) != 0 ||
         kwrite32(g_zcn_bar2 + 0xf6000, command) != 0)
         goto out;
+    if (polled_text) {
+        if (alias_1423_wait_msgbuf_reply(buffer + ALIAS_1423_RESP_OFF,
+                                         polled_text) != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] alias-1423 polled reply missing\n");
+            goto out;
+        }
+        if (wait_coredump_task_idle() != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] coredump task did not go idle\n");
+            goto out;
+        }
+        result = 0;
+        goto out;
+    }
     {
         struct kevent event;
         int events = 0;
+        int reply_complete = 0;
         memset(&event, 0, sizeof(event));
         if (spin_ms) {
-            /* Keep overwriting the builder word until the coredump event is
-             * readable, then for a short grace window so the command-2
-             * response builder has consumed buffer+0x4044.  The old code
-             * spun for the full spin_ms window even though the event was
-             * already readable after ~2.5-2.9 s on 14.23. */
-            const uint64_t grace_ms = ALIAS_RACE_GRACE_MS;
-            const uint64_t spin_start = alias_1423_now_ms();
-            const uint64_t end = spin_start + spin_ms;
-            const struct timespec poll_ts = {0, 0};
-            uint64_t event_ms = 0, last_poll = 0;
-            const char* end_reason = "window";
+            /* Keep overwriting the builder word until the reply header shows
+             * that the A53 has consumed it. An early kqueue notification
+             * does not prove that. */
+            const uint64_t begin = alias_1423_now_ms();
+            const uint64_t end = begin + spin_ms;
+            uint64_t consumed_ms = 0;
+            uint32_t writes = 0;
+            int consumed = 0;
             do {
                 if (kernel_copyin(&spin_val, buffer + spin_off,
                                   sizeof(spin_val)) != 0)
                     break;
-                const uint64_t now = alias_1423_now_ms();
-                if (events == 0 && now - last_poll >= 5) {
-                    last_poll = now;
-                    const int ev = kevent(kq, NULL, 0, &event, 1, &poll_ts);
-                    if (ev > 0 || (ev < 0 && errno != EINTR)) {
-                        events = ev;
-                        event_ms = now - spin_start;
-                    }
-                }
-                if (events != 0 && now - spin_start >= event_ms + grace_ms) {
-                    end_reason = "grace";
+                /* Sampled rarely so the check does not slow the race. */
+                uint32_t reply_magic = 0, reply_size = 0;
+                if ((writes++ & 15U) == 0 &&
+                    kread32_checked(buffer + ALIAS_1423_RESP_OFF,
+                                    &reply_magic) == 0 &&
+                    kread32_checked(buffer + ALIAS_1423_RESP_OFF + 8,
+                                    &reply_size) == 0 &&
+                    reply_magic == DECI5S_MAGIC &&
+                    reply_size > ALIAS_1423_EMPTY_REPLY_SIZE) {
+                    consumed = 1;
+                    reply_complete = 1;
+                    consumed_ms = alias_1423_now_ms() - begin;
                     break;
                 }
             } while (alias_1423_now_ms() < end);
-            const uint64_t spin_end_ms = alias_1423_now_ms() - spin_start;
-            if (events == 0) {
-                const struct timespec timeout = {15, 0};
-                events = kevent_retry_eintr(kq, NULL, 0, &event, 1, &timeout);
+            if (!consumed)
+                consumed_ms = alias_1423_now_ms() - begin;
+            klog_printf("kstuff-ng: fpkg: alias-1423 race: builder word consumed=%d after %lu ms and %u writes, limit %u ms\n",
+                        consumed, (unsigned long)consumed_ms, writes, spin_ms);
+            kstuff_p3_log("kstuff-ng: DIAG RACE spin_off=0x%x max_ms=%u copy=0x%x "
+                          "consumed=%d consumed_ms=%lu writes=%u\n",
+                          spin_off, (unsigned)spin_ms,
+                          (unsigned)KSTUFF_ALIAS_RACE_COPY_SIZE,
+                          consumed, (unsigned long)consumed_ms, writes);
+        }
+        /* The A53 writes its reply header last. With state bit 0x10 set,
+         * kevent is suppressed, so wait for a valid reply after a spin timeout
+         * and then use the verified settled-task check. Without the known task
+         * layout, keep bit 0x10 clear and fall back to the original event. */
+        if (use_polled) {
+            if (!reply_complete &&
+                alias_1423_wait_msgbuf_reply(buffer + ALIAS_1423_RESP_OFF,
+                                             polled_text ? polled_text : 1U) != 0) {
+                klog_printf("kstuff-ng: fpkg: [!] alias-1423 polled race reply missing\n");
+                goto out;
             }
-            klog_printf("kstuff-ng: DIAG RACE spin_off=0x%x max_ms=%u end=%s "
-                        "event_ms=%lu spin_end_ms=%lu events=%d\n",
-                        spin_off, (unsigned)spin_ms, end_reason,
-                        (unsigned long)event_ms, (unsigned long)spin_end_ms, events);
-        } else {
+            if (wait_coredump_task_idle() != 0) {
+                klog_printf("kstuff-ng: fpkg: [!] raced coredump task did not go idle\n");
+                goto out;
+            }
+            result = 0;
+            goto out;
+        }
+        {
             const struct timespec timeout = {15, 0};
             events = kevent_retry_eintr(kq, NULL, 0, &event, 1, &timeout);
         }
@@ -2824,7 +2308,8 @@ int a53_transport_alias_read_1423(uint64_t address, uint64_t landing,
         packet.command.common.self_size = sizeof(packet.command);
         packet.command.common.total_size = sizeof(packet.command);
         packet.command.common.type = SDBGP_GET_MSGBUF;
-        if (a53_transport_alias_send_1423(&packet, sizeof(packet), 0, 0, 0) != 0 ||
+        if (a53_transport_alias_send_1423(&packet, sizeof(packet), 0, 0, 0,
+                                          (uint32_t)delta) != 0 ||
             a53_transport_alias_dma_read_1423(ALIAS_1423_RESP_OFF, prefix,
                                              sizeof(prefix)) != 0)
             goto restore;
@@ -2871,10 +2356,7 @@ int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
      * image (0x171140 bytes, landing in the safe gap at 0x88271140 instead
      * of the old 0x8000-byte copy, which lost the race under load. */
     const uint64_t offset = (0x88100000ULL - state.ds_va);
-    const uint64_t last = ALIAS_RACE_COPY_SIZE;
-    _Static_assert(ALIAS_RACE_COPY_SIZE >= 0x2000ULL &&
-                   ALIAS_RACE_COPY_SIZE <= 0x171140ULL,
-                   "alias-1423 race copy window size");
+    const uint64_t last = KSTUFF_ALIAS_RACE_COPY_SIZE;
     scratch_offset = (A53_DMA_BASE_PA + 0x14000ULL) - state.ds_va;
     if (kernel_copyin(&scratch_offset, state.fields, 8) != 0 ||
         kernel_copyin(&ring_size, state.fields + 8, 8) != 0 ||
@@ -2898,7 +2380,7 @@ int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
                 target_va, command_no);
     result = a53_transport_alias_send_1423(
         request, sizeof(request), 0x4044U,
-        (uint32_t)(target_va - 0x78004040ULL), 8000U);
+        (uint32_t)(target_va - 0x78004040ULL), 8000U, 0);
 restore:
     if (msgbuf_mdsr_restore(&state) != 0) {
         klog_printf("kstuff-ng: fpkg: [!] alias-1423 race MDSR restore failed; reboot required\n");
@@ -2939,7 +2421,7 @@ int a53_transport_alias_invoke_worker_1423(
     memcpy(plan + 12, &count32, sizeof(count32));
     memcpy(plan + 0x10U, records, count * sizeof(struct fpkg_bootstrap_record));
     memcpy(plan + RESTORE_OFF, snapshot, snapshot_size);
-    if (a53_transport_alias_send_1423(request, REQ_SIZE, 0, 0, 0) != 0)
+    if (a53_transport_alias_send_1423(request, REQ_SIZE, 0, 0, 0, 0) != 0)
         goto out;
     {
         uint8_t response[0x68];

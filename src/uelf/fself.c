@@ -108,6 +108,7 @@ static int copy_from_kernel_buffer(void* dst, uint64_t src, uint64_t src_end, ui
 static int parse_header_fself(uint64_t header, uint32_t size, struct fself_header_info* info)
 {
     uint64_t header_end = header + size;
+    uint16_t header_size;
     uint16_t n_entries;
     memset(info, 0, sizeof(*info));
     if(header_end < header)
@@ -115,7 +116,8 @@ static int parse_header_fself(uint64_t header, uint32_t size, struct fself_heade
         METRIC_INC(fself_header_parse_failures);
         return 0;
     }
-    if(copy_from_kernel_buffer(&n_entries, header, header_end, 24, sizeof(n_entries)))
+    if(copy_from_kernel_buffer(&header_size, header, header_end, 12, sizeof(header_size))
+    || copy_from_kernel_buffer(&n_entries, header, header_end, 24, sizeof(n_entries)))
     {
         METRIC_INC(fself_header_parse_failures);
         return 0;
@@ -152,7 +154,12 @@ static int parse_header_fself(uint64_t header, uint32_t size, struct fself_heade
         return 0;
     }
     info->is_fself = 1;
-    info->authinfo_offset = ex_offset + 64 + 48 + n_entries * 80 + 80;
+    /* Use SELF header_size (offset 12) so both NPDRM (+48) and non-NPDRM (+0)
+     * FSELFs locate the embedded signature/authinfo block accurately. */
+    uint64_t meta_offset = (header_size >= ex_offset + 64)
+                         ? (uint64_t)header_size
+                         : (ex_offset + 64 + 48);
+    info->authinfo_offset = meta_offset + (uint64_t)n_entries * 80 + 80;
     METRIC_INC(fself_header_parse_fself);
     return info->is_fself;
 }
@@ -845,6 +852,11 @@ static void fself_p3_trace(uint8_t site, uint8_t outcome, uint32_t id, uint16_t 
           outcome < FSELF_P3_EV_COUNT ? s_p3_outcome_names[outcome] : "?", id, (unsigned int)count, value);
 }
 
+void fself_p3_debug_trace(uint32_t id, uint16_t count, uint32_t value)
+{
+    fself_p3_trace(0xff, FSELF_P3_EV_XO, id, count, value);
+}
+
 /* UELF took the real lock for td at site index: the watchdog times the hold from here. */
 static void fself_p3_note_holder(uint64_t td, int index)
 {
@@ -999,14 +1011,19 @@ static int fself_p3_release_locks(uint64_t td)
     const uint64_t since = __atomic_exchange_n(&shared_area.fself_p3.holder_tsc, 0, __ATOMIC_ACQ_REL);
     if(since)
     {
+        const uint64_t now = uelf_rdtsc();
         // Only the holder releases, so this read-compare-store has no competing writer.
-        const uint64_t held = uelf_rdtsc() - since;
-        if(held > __atomic_load_n(&shared_area.fself_p3.max_hold_ticks, __ATOMIC_RELAXED))
+        // Guard against slight cross-core TSC skew when the thread migrates while holding.
+        if(now > since)
         {
-            __atomic_store_n(&shared_area.fself_p3.max_hold_ticks, held, __ATOMIC_RELAXED);
-            __atomic_store_n(&shared_area.fself_p3.max_hold_site,
-                             __atomic_load_n(&shared_area.fself_p3.holder_site, __ATOMIC_RELAXED),
-                             __ATOMIC_RELAXED);
+            const uint64_t held = now - since;
+            if(held > __atomic_load_n(&shared_area.fself_p3.max_hold_ticks, __ATOMIC_RELAXED))
+            {
+                __atomic_store_n(&shared_area.fself_p3.max_hold_ticks, held, __ATOMIC_RELAXED);
+                __atomic_store_n(&shared_area.fself_p3.max_hold_site,
+                                 __atomic_load_n(&shared_area.fself_p3.holder_site, __ATOMIC_RELAXED),
+                                 __ATOMIC_RELAXED);
+            }
         }
     }
     __atomic_store_n(&shared_area.fself_p3.holder, 0, __ATOMIC_RELEASE);
@@ -1248,9 +1265,15 @@ static int fself_p3_emulate_loadable(const uint64_t* regs, uint64_t request)
     s_context_cache.valid = 0;
     s_header_cache.valid = 0;
     // entry->ctx is one of authmgr's recycled context slots; if it now carries another id, its header is not this module's.
-    uint32_t slot_id;
+    uint32_t slot_id = 0;
     if(copy_u32_from_kernel(&slot_id, entry->ctx + 0x1c) || slot_id != id)
+    {
         fself_p3_count(&shared_area.fself_p3.ctx_alias);
+        KLOGK(KLOGK_URGENT, "P3 loadable ctx alias id=%u slot=%u ctx=%lx",
+              id, slot_id, entry->ctx);
+        fself_p3_fail(FSELF_P3_FAIL_AUTHINFO);
+        return FSELF_P3_DENIED;
+    }
     if(!get_context_fself_info(entry->ctx, &e_type, &is_ps4, authinfo, &have_authinfo))
     {
         fself_p3_fail(FSELF_P3_FAIL_AUTHINFO);
@@ -1283,6 +1306,8 @@ static int fself_p3_emulate_block(uint64_t ctx, uint64_t request)
     if(size != out_size || !size || size > SELF_BLOCK_SIZE
     || !uelf_dmem_range_valid(r[1], size) || !uelf_dmem_range_valid(r[2], size))
     {
+        KLOGK(KLOGK_URGENT, "P3 block refused id=%u out=%x staged=%x dst=%lx src=%lx",
+              (uint32_t)(r[7] >> 32), out_size, size, r[1], r[2]);
         fself_p3_fail(FSELF_P3_FAIL_BLOCK);
         return FSELF_P3_DENIED;
     }
@@ -1396,6 +1421,26 @@ static void fself_p3_deny_xo(int index, uint64_t header, uint32_t size)
  * header is swapped for the kernel's signed mini-syscore header so SAMU
  * creates a real context; the return trap restores it and records the id.
  */
+/* No-TF execve hook runs at syscall entry; if p_appinfo is not attached yet, set the wire bit when the
+ * kernel verifies the FSELF header, before application_on_exec_switched_vmspace copies it to vm_map. */
+static void fself_p3_try_set_app_wire(uint32_t tag)
+{
+    uint64_t fw = FWVER;
+    if(fw < 0x1400 || fw > 0x1442)
+        return;
+    uint64_t td, proc, appinfo;
+    uint32_t flags;
+    if(copy_current_thread_from_pcpu_cached(&td) || !td
+    || copy_u64_from_kernel(&proc, td + td_proc) || !proc
+    || copy_u64_from_kernel(&appinfo, proc + 0x578) || !appinfo
+    || copy_u32_from_kernel(&flags, appinfo + 0x150) || (flags & 0x100))
+        return;
+    const uint32_t newflags = flags | 0x100;
+    if(copy_u32_to_kernel(appinfo + 0x150, newflags))
+        return;
+    fself_p3_debug_trace((uint32_t)appinfo, (uint16_t)(newflags & 0xffff), 0x77777700u | tag);
+}
+
 static void fself_p3_verify_header(uint64_t* regs, int index, uint64_t td, uint64_t request)
 {
     const uint64_t ctx = regs[RBX];
@@ -1420,6 +1465,8 @@ static void fself_p3_verify_header(uint64_t* regs, int index, uint64_t td, uint6
     if(fself)
         fself_p3_deny_xo(index, header, size);
 #endif
+    if(fself)
+        fself_p3_try_set_app_wire(1);
     uint8_t* backup = shared_area.fself_p3.hdr_backup;
     const size_t backup_size = sizeof(shared_area.fself_p3.hdr_backup);
     if(fself)
@@ -1678,16 +1725,16 @@ static int fself_p3_handle_woken(uint64_t* regs, uint64_t td)
 
 int try_handle_fself_p3_gp(uint64_t* regs)
 {
-    // sx_xlock reads the owner through r13 (spin, no lock held) or rcx (sleepq chain lock held); rax may hold the word too.
+    // _sx_xlock_hard only dereferences the owner through r13 (spin), rcx (sleepq chain lock held),
+    // or rax (td_locks++ with KSTUFF_FSELF_P3_WOKEN). Checking only those three registers avoids
+    // hijacking an unrelated #GP that happens to carry a stale tag in another register.
     int reg = -1;
     if(is_fself_p3_tag(regs[R13]))
         reg = R13;
     else if(is_fself_p3_tag(regs[RCX]))
         reg = RCX;
-    else
-        for(int i = 0; i <= R15; i++)
-            if(is_fself_p3_tag(regs[i]))
-                reg = i;
+    else if(is_fself_p3_tag(regs[RAX]))
+        reg = RAX;
     if(reg < 0)
         return 0;
     uint64_t* word = fself_p3_word();

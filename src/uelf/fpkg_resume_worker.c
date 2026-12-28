@@ -1,9 +1,51 @@
 #include "fpkg_resume_worker.h"
 #include "utils.h"
 #include "shared_area.h"
+#include "fakekeys.h"
 #include "fpkg-control.h"
 #include "fpkg-firmware-profile.h"
 #include <errno.h>
+
+static int is_resume_synthetic_or_native_fake_pair(uint32_t xts, uint32_t cmac,
+                                                   uint32_t xts_index,
+                                                   uint32_t cmac_index)
+{
+    if(xts == UINT32_MAX - 2U && cmac == UINT32_MAX - 3U)
+        return 1;
+#if KSTUFF_FPKG_P2
+    /* Native AES-XTS debug PS5 FPKGs allocate 0x13<gen:16><idx+1:8> fake
+     * handles paired with synthetic A53IO indices (0xff / 0xfe) and are not
+     * registered in SBE or flagged in gp_probe.legacy_fake_mask. */
+    if(xts_index != 0xffU || cmac_index != 0xfeU)
+        return 0;
+    if((xts & 0xff000000U) != 0x13000000U || (cmac & 0xff000000U) != 0x13000000U)
+        return 0;
+    uint16_t gen_xts = (uint16_t)((xts >> 8) & 0xffffU);
+    uint16_t gen_cmac = (uint16_t)((cmac >> 8) & 0xffffU);
+    uint8_t slot_xts = (uint8_t)(xts & 0xffU);
+    uint8_t slot_cmac = (uint8_t)(cmac & 0xffU);
+    if(!gen_xts || !gen_cmac || !slot_xts || !slot_cmac
+    || slot_xts > SHARED_FAKE_KEY_SLOTS || slot_cmac > SHARED_FAKE_KEY_SLOTS
+    || slot_xts == slot_cmac)
+        return 0;
+    int idx_xts = (int)slot_xts - 1;
+    int idx_cmac = (int)slot_cmac - 1;
+    if(idx_xts < 63 && idx_cmac < 63)
+    {
+        uint64_t bits = (UINT64_C(1) << idx_xts) | (UINT64_C(1) << idx_cmac);
+        if((__atomic_load_n(&shared_area.gp_probe.legacy_fake_mask,
+                            __ATOMIC_ACQUIRE) & bits) == bits)
+            return 0;
+    }
+    uint8_t tmp[32];
+    return get_fake_key(idx_xts, gen_xts, tmp)
+        && get_fake_key(idx_cmac, gen_cmac, tmp);
+#else
+    (void)xts_index;
+    (void)cmac_index;
+    return 0;
+#endif
+}
 
 extern char sceSblServiceMailbox[];
 extern char syscall_after[];
@@ -15,21 +57,25 @@ static uint64_t relocated_worker(const struct fpkg_firmware_profile *profile)
 }
 
 /* ppfs_cleanup_kthread_resume, immediately after the ppfs_update helper
- * (found on 14.42 at 0xffffffff80581af0 = worker+0x470; same worker-relative
- * +0x470 on 14.40, where worker is 0xffffffff80581680 and the mailbox is
- * 0xffffffff807adec0, so cleanup - mailbox = -0x22c3d0).
- * Synthetic-plaintext mounts have no SBL key pair, so they must NOT enter the
- * native ppfs_update_cmac_and_sbl_handle path (does not return for them);
+ * (found on 14.42 at worker-relative 0xffffffff80581af0, delta +0x470).
+ * Synthetic-plaintext mounts have no SBL key pair, so they must NOT enter
+ * the native ppfs_update_cmac_and_sbl_handle path (does not return for them);
  * this native cleanup entry actually wakes the parked ScePprPfsResumeWorker
- * kthread. The profile delta is signed and relative to sceSblServiceMailbox.
+ * kthread. Present with the same prologue and the same +0x188/+0x1a0/+0x198
+ * offsets on every supported firmware's kernel ELF (14.20 excepted: it
+ * reuses 14.22's delta, unverified on that kernel), so every profile carries
+ * its own delta from its relocated worker address instead of gating on 14.42
+ * alone. The profile worker field is a link-time relative anchor, not an
+ * absolute kernel address: relocate it via relocated_worker() before adding
+ * the delta.
  * Credit for locating the function on 14.42: Zha0yuE. */
 static uint64_t relocated_ppfs_cleanup_kthread_resume(
     const struct fpkg_firmware_profile *profile)
 {
     if(!profile->cleanup_kthread_resume_delta)
         return 0;
-    return (uint64_t)(uintptr_t)sceSblServiceMailbox
-         + profile->cleanup_kthread_resume_delta;
+    return relocated_worker(profile)
+         + (int64_t)profile->cleanup_kthread_resume_delta;
 }
 
 /* The UELF runs at CPL3. Arrange for the intercepted getppid syscall to
@@ -81,7 +127,7 @@ int try_schedule_fpkg_resume_worker(uint64_t *regs, const uint64_t *args,
                          sizeof(worker_type)) &&
        !copy_from_kernel(&worker_suspend, worker + 0xe5,
                          sizeof(worker_suspend)) &&
-       xts == UINT32_MAX - 2U && cmac == UINT32_MAX - 3U &&
+       is_resume_synthetic_or_native_fake_pair(xts, cmac, xts_index, cmac_index) &&
        xts_index != UINT32_MAX && cmac_index != UINT32_MAX &&
        pending == 1 && (worker_type & 0x20) && (worker_suspend & 1))
     {

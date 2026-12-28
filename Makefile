@@ -13,11 +13,9 @@ CFLAGS += -MMD -MP
 # clang 23 treats the volatile-zero string offset idiom as an error under -Werror.
 CFLAGS += -Wno-string-plus-int
 FPKG_RESUME_TIMEOUT_US ?= 60000000
-ALIAS_RACE_GRACE_MS ?= 300
-ALIAS_RACE_COPY_SIZE ?= 0x171140
-KSTUFF_SKIP_RACE_VERIFY ?= 0
 KSTUFF_OBS ?= 0
 KSTUFF_RIK_PROBE ?= 0
+KSTUFF_DIAG_SLOW ?= $(KSTUFF_RIK_PROBE)
 # 14.xx: build the KELF trap path without ring-0 single-step (the hypervisor never returns a kernel #DB)
 KSTUFF_KELF_NO_TF ?= 1
 KSTUFF_DIAG_SKIP_SHELLCORE ?= 0
@@ -27,13 +25,8 @@ KSTUFF_DIAG_STDOUT ?= 0
 KSTUFF_DIAG_TEXTDUMP ?= 0
 # Diagnostic markers written from KELF/UELF into shared_area.diag_marker.
 KSTUFF_DIAG_MARKERS ?= 0
-# Diagnostic settle pauses in core_main (0.1.5 default was always-on usleep; v1.06 default is 0).
-KSTUFF_DIAG_SLOW ?= 0
 # Diagnostic: arm SblPfs:sx on every FPKG nmount and log verifyImage sx return state (retail probe).
 KSTUFF_DIAG_RETAIL_PROBE ?= 0
-# Hold an empty connection to elfldr:9021 until the arming window ends so autoload payloads queue behind kstuff (no !delay).
-KSTUFF_ELFLDR_HOLD ?= 1
-KSTUFF_ELFLDR_HOLD_EXTRA_MS ?= 500
 # 14.xx no-TF only: FPKG verifyImage via SblPfs:sx owner poisoning (P1) plus return-address hijack (P2)
 KSTUFF_FPKG_P2 ?= 1
 ifneq ($(KSTUFF_FPKG_P2),0)
@@ -62,7 +55,21 @@ $(error KSTUFF_KLOGK requires KSTUFF_KELF_NO_TF=1)
 endif
 endif
 KSTUFF_FSELF_P3_NOXO ?= 1
-CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DALIAS_RACE_GRACE_MS=$(ALIAS_RACE_GRACE_MS) -DALIAS_RACE_COPY_SIZE=$(ALIAS_RACE_COPY_SIZE) -DKSTUFF_SKIP_RACE_VERIFY=$(KSTUFF_SKIP_RACE_VERIFY) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE) -DKSTUFF_DIAG_TEXTDUMP=$(KSTUFF_DIAG_TEXTDUMP) -DKSTUFF_DIAG_MARKERS=$(KSTUFF_DIAG_MARKERS) -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW) -DKSTUFF_DIAG_RETAIL_PROBE=$(KSTUFF_DIAG_RETAIL_PROBE) -DKSTUFF_ELFLDR_HOLD=$(KSTUFF_ELFLDR_HOLD) -DKSTUFF_ELFLDR_HOLD_EXTRA_MS=$(KSTUFF_ELFLDR_HOLD_EXTRA_MS)
+# 14.xx diagnostic file logger (/data/kstuff_p3.log); off by default to avoid unbounded SSD writes
+KSTUFF_P3_FILE_LOG ?= 0
+# Accel fork: A53 command-1 copy window for the 14.xx alias race. Fenix upstream
+# keeps the full 0x171140 image copy; 0x2000 covers the 0x4044 builder read and
+# was validated on 14.40 retail (override to 0x171140 if you hit S3 wake issues).
+KSTUFF_ALIAS_RACE_COPY_SIZE ?= 0x2000
+# Turbo build: skip post-race PTE/alias readback verification (worker reply
+# checks stay enforced). Default 0 = full verification.
+KSTUFF_SKIP_RACE_VERIFY ?= 0
+# Hold the elfldr TCP listener (port 9021) while the ShellCore/ShellUI/app.db
+# arming window is open so pldmgr autoload queues the next payload instead of
+# racing kstuff (no !delay item needed in autoload.txt).
+KSTUFF_ELFLDR_HOLD ?= 1
+KSTUFF_ELFLDR_HOLD_EXTRA_MS ?= 500
+CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_P3_FILE_LOG=$(KSTUFF_P3_FILE_LOG) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE) -DKSTUFF_DIAG_TEXTDUMP=$(KSTUFF_DIAG_TEXTDUMP) -DKSTUFF_DIAG_MARKERS=$(KSTUFF_DIAG_MARKERS) -DKSTUFF_DIAG_RETAIL_PROBE=$(KSTUFF_DIAG_RETAIL_PROBE) -DKSTUFF_ALIAS_RACE_COPY_SIZE=$(KSTUFF_ALIAS_RACE_COPY_SIZE) -DKSTUFF_SKIP_RACE_VERIFY=$(KSTUFF_SKIP_RACE_VERIFY) -DKSTUFF_ELFLDR_HOLD=$(KSTUFF_ELFLDR_HOLD) -DKSTUFF_ELFLDR_HOLD_EXTRA_MS=$(KSTUFF_ELFLDR_HOLD_EXTRA_MS)
 ifneq ($(KSTUFF_DIAG_STDOUT),0)
 CPPFLAGS += -Dklog_printf=diag_klog_printf
 else
@@ -81,6 +88,11 @@ ifneq ($(KSTUFF_OBS),1)
 $(error KSTUFF_OBS must be 0 or 1)
 endif
 endif
+ifneq ($(KSTUFF_P3_FILE_LOG),0)
+ifneq ($(KSTUFF_P3_FILE_LOG),1)
+$(error KSTUFF_P3_FILE_LOG must be 0 or 1)
+endif
+endif
 
 BUILD_CONFIG := .build-config
 
@@ -89,8 +101,8 @@ FORCE:
 
 $(BUILD_CONFIG): FORCE
 	@set -e; tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
-	printf 'KSTUFF_OBS=%s\nFPKG_RESUME_TIMEOUT_US=%s\nALIAS_RACE_GRACE_MS=%s\nALIAS_RACE_COPY_SIZE=%s\nKSTUFF_SKIP_RACE_VERIFY=%s\nKSTUFF_ELFLDR_HOLD=%s\nKSTUFF_ELFLDR_HOLD_EXTRA_MS=%s\nCFLAGS=%s\nCPPFLAGS=%s\nUELF_OPT=%s\nUELF_ARCH=%s\n' \
-		"$(KSTUFF_OBS)" "$(FPKG_RESUME_TIMEOUT_US)" "$(ALIAS_RACE_GRACE_MS)" "$(ALIAS_RACE_COPY_SIZE)" "$(KSTUFF_SKIP_RACE_VERIFY)" "$(KSTUFF_ELFLDR_HOLD)" "$(KSTUFF_ELFLDR_HOLD_EXTRA_MS)" "$(CFLAGS)" "$(CPPFLAGS)" "$(UELF_OPT)" "$(UELF_ARCH)" > "$$tmp"; \
+	printf 'KSTUFF_OBS=%s\nFPKG_RESUME_TIMEOUT_US=%s\nKSTUFF_ALIAS_RACE_COPY_SIZE=%s\nKSTUFF_SKIP_RACE_VERIFY=%s\nKSTUFF_ELFLDR_HOLD=%s\nKSTUFF_ELFLDR_HOLD_EXTRA_MS=%s\nCFLAGS=%s\nCPPFLAGS=%s\nUELF_OPT=%s\nUELF_ARCH=%s\n' \
+		"$(KSTUFF_OBS)" "$(FPKG_RESUME_TIMEOUT_US)" "$(KSTUFF_ALIAS_RACE_COPY_SIZE)" "$(KSTUFF_SKIP_RACE_VERIFY)" "$(KSTUFF_ELFLDR_HOLD)" "$(KSTUFF_ELFLDR_HOLD_EXTRA_MS)" "$(CFLAGS)" "$(CPPFLAGS)" "$(UELF_OPT)" "$(UELF_ARCH)" > "$$tmp"; \
 	if ! cmp -s "$$tmp" "$@"; then mv -f "$$tmp" "$@"; fi
  
 SRC := $(shell find src -name '*.c' -not -path 'src/uelf/*')
@@ -134,12 +146,14 @@ kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_ALIAS_OBJ) Makefile $(FW_PATCH_SCRIPT
 	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_ALIAS_OBJ) $(LDLIBS) -Wl,-s
 	$(PYTHON) $(FW_PATCH_SCRIPT) $@
 
-%.o: %.c $(BUILD_CONFIG)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
-
 CORE_CFLAGS := $(CFLAGS) -O0 -fno-stack-protector -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
+# Keep the src/core rule before the generic %.o rule: GNU make 3.81 (macOS)
+# picks the first matching pattern rule, and core_main must build with
+# CORE_CFLAGS (-O0), not the default -Os.
 src/core/%.o: src/core/%.c $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CORE_CFLAGS) -Wno-unused-function -Wno-unused-variable -Wno-parentheses -Wno-format -Wno-string-plus-int -c -o $@ $<
+%.o: %.c $(BUILD_CONFIG)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 src/structs.inc: src/structs-ps5.inc
 	cp $< $@
 
@@ -204,7 +218,7 @@ modules:
 
 BEARSSL_LIB := $(BEARSSL)/build/libbearssl.a
 BEARSSL_CC  := $(HOSTCC) -nostdlib -nostdinc -isystem $(BSD_HDRS) -O3 -march=znver2 -g \
-                -ffreestanding -ffunction-sections -fdata-sections -fvisibility=hidden \
+                -ffreestanding -fno-stack-protector -ffunction-sections -fdata-sections -fvisibility=hidden \
                 -include "$(abspath $(MODULE)/overrides.h)"
 
 $(BEARSSL_LIB): $(MODULE)/overrides.h | modules
@@ -229,6 +243,7 @@ ISAL_OBJDIR := $(ISA_L)/bin/ps5-zen2-minimal
 ISAL_LIB    := $(ISA_L)/bin/isa-l_crypto.a
 ISAL_CFLAGS := -O3 -fPIC -ffunction-sections -fdata-sections -fno-stack-protector \
                -U_FORTIFY_SOURCE -DNO_COMPAT_ISAL_CRYPTO_API_2_24 -DSAFE_PARAM \
+               -nostdinc -isystem $(BSD_HDRS) \
                -I$(ISA_L)/include
 ISAL_ASFLAGS := -f elf64 -D SAFE_DATA -I$(ISA_L)/ -I$(ISA_L)/include/ \
                 -I$(ISA_L)/aes/ -I$(ISA_L)/sha256_mb/ -I$(ISA_L)/intel-ipsec-mb/lib/
@@ -284,6 +299,11 @@ src/uelf/uelf: $(wildcard src/uelf/*.c) $(wildcard src/uelf/*.h) \
 	  -DKSTUFF_OBS=$(KSTUFF_OBS) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_DIAG_RETAIL_PROBE=$(KSTUFF_DIAG_RETAIL_PROBE) $(wildcard src/uelf/*.c) \
 	  $(BEARSSL_LIB) $(ISAL_LIB) \
 	  -o $@ -Wl,-z,max-page-size=4096
+	@# UELF has no TLS, so a stack-protector read of %fs:0x28 faults and hangs
+	@# the console; some distro compilers enable it by default.
+	@if LC_ALL=C grep -q __stack_chk_fail $@; then \
+	  echo "error: $@ uses the stack protector; run make clean and rebuild" >&2; rm -f $@; exit 1; \
+	fi
 
 src/uelf/uelf.bin: src/uelf/uelf
 	$(HOSTOBJCOPY) --strip-all $< $@

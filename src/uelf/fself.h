@@ -27,4 +27,5 @@ int try_handle_fself_mailbox(uint64_t* regs, uint64_t lr);
 int try_handle_fself_p3_gp(uint64_t* regs);
 void fself_p3_handle_return(uint64_t* regs);
 void fself_p3_rearm(void);
+void fself_p3_debug_trace(uint32_t id, uint16_t count, uint32_t value);
 #endif

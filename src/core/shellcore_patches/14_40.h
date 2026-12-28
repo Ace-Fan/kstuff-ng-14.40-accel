@@ -54,6 +54,10 @@ static struct shellcore_patch shellcore_patches_1440_retail[] = {
     {0x7D3408, "\xeb", 1}, // PS4 PKG Installer Patch 4
     {0x7D7172, "\xeb", 1}, // PS5 PKG Installer Patch 4
     {0x7DB780, "\x48\x31\xc0\xc3", 4}, // PKG Installer
+
+    // Launch gate: ignore trophyCheck/trophyInstall failures (abort 0x80a4000c).
+    {0x7F9FAC, "\x31\xc0\x90\x90\x90\x90", 6}, // js -> xor eax,eax; nop4 (trophyCheck failure)
+    {0x820FDB, "\x90\x90", 2}, // js -> nop2 (trophyInstall failure)
 };
 
 static struct shellcore_patch shellcore_patches_1440_testkit[] = {

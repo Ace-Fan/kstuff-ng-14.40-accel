@@ -164,10 +164,8 @@ struct kstuff_gp_probe
     uint64_t heals;
     /* TSC of the last poison restore per lock (SblPfs, kms); re-poisoning waits briefly so the faulting spinner can take the free word. */
     uint64_t restore_tsc[2];
-    /* cleanup_a53io_pkg_keys handshake: DMEM offset of the poisoned a53io ctx mutex word (0 when none), its ctx and the unmounting thread. */
-    uint64_t cleanup_word_pa;
-    uint64_t cleanup_ctx;
-    uint64_t cleanup_td;
+    /* cleanup_a53io_pkg_keys handshake: count of scopes with an armed a53io ctx mutex (slot data lives in kstuff_fpkg_scope). */
+    uint64_t cleanup_armed;
     uint64_t cleanup_planted;
     uint64_t cleanup_emulated;
     uint64_t cleanup_last_failure;
@@ -189,8 +187,10 @@ struct kstuff_gp_probe
 #define KSTUFF_FPKG_P2_IDX_TAG 0xdeb3c0ffee000000ull
 /* Owner value while UELF itself holds "kms" to edit the bitmap; acquirers keep faulting until it is released, so it is never restored by the #GP handler. */
 #define KSTUFF_IDX_LOCK_HELD 0xdeb2c0ffee000000ull
-/* Owner planted in the a53io ctx mutex at ClearKey time; cleanup_a53io_pkg_keys faults on it right after its failing index puts. */
+/* Owner planted in the a53io ctx mutex; bits 8..10 encode the scope slot index (0..7), disjoint from FreeBSD mtx flag bits 0..2. */
 #define KSTUFF_CLEANUP_MTX_POISON 0xdeb1c0ffee000000ull
+#define KSTUFF_CLEANUP_MTX_POISON_SLOT_SHIFT 8
+#define KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK (0x7ull << KSTUFF_CLEANUP_MTX_POISON_SLOT_SHIFT)
 
 /* Outcomes of hijacked sceSblPfsClearKey lock returns, relayed to klog. */
 struct kstuff_fpkg_p2_clear_stats
@@ -199,6 +199,41 @@ struct kstuff_fpkg_p2_clear_stats
     uint64_t emulated;
     /* Any other pair: stock ClearKey ran unchanged. */
     uint64_t stock;
+};
+#endif
+
+#if KSTUFF_KELF_NO_TF
+/* Non-canonical owner planted in "application lock" (14.22-14.42) or "rtld stats lock" (14.00-14.20) during SYS_execve. */
+#define KSTUFF_ASLR_LOCK_POISON 0xdeadc0ffee000000ull
+/* Planted over the exec_self_imgact return slot of the pre-ASLR helper. */
+#define KSTUFF_ASLR_RET_TAG 0xdeacc0ffee000000ull
+
+enum { SHARED_ASLR_NOTF_SLOTS = 8 };
+
+struct kstuff_aslr_notf_slot
+{
+    uint64_t td;
+    uint64_t ret_slot;
+};
+
+/* No-TF ASLR disable (0x400000) across 14.00-14.42 during SYS_execve. */
+struct kstuff_aslr_notf
+{
+    /* Published last; nonzero enables the hook. */
+    uint64_t lock;
+    uint64_t word_pa;
+    uint64_t guard;
+    uint64_t vop_fn;
+    uint64_t vop_str;
+    uint64_t armed;
+    uint64_t pending;
+    uint64_t restore_tsc;
+    uint64_t arm_calls;
+    uint64_t disarm_calls;
+    uint64_t gp_hits;
+    uint64_t hijacks;
+    uint64_t applied;
+    struct kstuff_aslr_notf_slot slots[SHARED_ASLR_NOTF_SLOTS];
 };
 #endif
 
@@ -368,6 +403,10 @@ struct kstuff_fpkg_scope
     /* Real return address behind KSTUFF_FPKG_P2_CLEAR_RET_TAG and the legacy fake pair (XTS << 32 | CMAC) to release there. */
     uint64_t p2_clear_return;
     uint64_t p2_clear_pair;
+    /* Per-scope cleanup_a53io_pkg_keys handshake: DMEM offset of ctx->mtx owner word (0 = unarmed), ctx VA, and last temporary-restore TSC. */
+    uint64_t p2_cleanup_pa;
+    uint64_t p2_cleanup_ctx;
+    uint64_t p2_cleanup_restore_tsc;
 #endif
 };
 
@@ -465,7 +504,12 @@ struct kstuff_metrics
     uint64_t syscall_get_fpkg_sdk_compiled_version_armed;
     uint64_t syscall_get_fpkg_sdk_compiled_version_trap;
     uint64_t syscall_get_fpkg_sdk_compiled_version_emulated;
-    uint64_t reserved_syscall_metrics[6];
+    uint64_t npdrm_ioctl_dispatched;
+    uint64_t npdrm_ioctl_emulated;
+    uint64_t npdrm_ioctl_not_debug;
+    uint64_t npdrm_ioctl_user_fault;
+    uint64_t npdrm_ioctl_decrypt_fail;
+    uint64_t reserved_syscall_metrics[1];
     uint64_t syscall_nmount_armed;
     uint64_t syscall_nmount_trap;
     uint64_t syscall_nmount_emulated;
@@ -760,6 +804,12 @@ struct kstuff_snapshot
     uint64_t fpkg_plaintext_key_pairs_outstanding;
 };
 
+struct kstuff_fake_key_gens
+{
+    uint32_t seq;
+    uint32_t slot[SHARED_FAKE_KEY_SLOTS];
+};
+
 struct shared_area_layout
 {
     uint64_t bitmask;
@@ -795,9 +845,13 @@ struct shared_area_layout
 #if KSTUFF_FSELF_P3
     struct kstuff_fself_p3 fself_p3;
 #endif
+#if KSTUFF_KELF_NO_TF
+    struct kstuff_aslr_notf aslr_notf;
+#endif
 #if KSTUFF_KLOGK
     struct kstuff_klogk klogk;
 #endif
+    struct kstuff_fake_key_gens fake_key_gens;
 #if KSTUFF_OBS
     struct kstuff_metrics metrics;
     struct kstuff_word_log word_log;
@@ -832,24 +886,34 @@ _Static_assert(sizeof(struct kstuff_ioctl_com_entry) == 24, "unexpected ioctl co
 _Static_assert(sizeof(struct kstuff_ioctl_com_table) == 3088, "unexpected ioctl com table size");
 _Static_assert(sizeof(struct kstuff_msg_log) == 504, "unexpected message log size");
 _Static_assert(sizeof(struct kstuff_snapshot) == 6192, "unexpected snapshot size");
+_Static_assert(sizeof(struct kstuff_fake_key_gens) == 256, "unexpected fake_key_gens size");
 #if KSTUFF_KELF_NO_TF
-#define KSTUFF_GP_PROBE_SIZE (sizeof(struct kstuff_gp_probe) + KSTUFF_FPKG_P2 * SHARED_FPKG_SCOPE_SLOTS * 4 * sizeof(uint64_t))
+#define KSTUFF_GP_PROBE_SIZE (sizeof(struct kstuff_gp_probe) + KSTUFF_FPKG_P2 * SHARED_FPKG_SCOPE_SLOTS * 7 * sizeof(uint64_t))
 #else
 #define KSTUFF_GP_PROBE_SIZE 0
+#endif
+#if KSTUFF_FPKG_P2
+_Static_assert(SHARED_FPKG_SCOPE_SLOTS <= 8, "cleanup mutex poison slot mask requires <= 8 scope slots");
 #endif
 #if KSTUFF_FSELF_P3
 #define KSTUFF_FSELF_P3_SIZE sizeof(struct kstuff_fself_p3)
 #else
 #define KSTUFF_FSELF_P3_SIZE 0
 #endif
+#if KSTUFF_KELF_NO_TF
+#define KSTUFF_ASLR_NOTF_SIZE sizeof(struct kstuff_aslr_notf)
+#else
+#define KSTUFF_ASLR_NOTF_SIZE 0
+#endif
 #if KSTUFF_KLOGK
 #define KSTUFF_KLOGK_SIZE sizeof(struct kstuff_klogk)
 #else
 #define KSTUFF_KLOGK_SIZE 0
 #endif
+#define KSTUFF_FAKE_KEY_GENS_SIZE sizeof(struct kstuff_fake_key_gens)
 #if KSTUFF_OBS
-_Static_assert(sizeof(struct shared_area_layout) == 14464 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_KLOGK_SIZE, "unexpected shared_area size");
+_Static_assert(sizeof(struct shared_area_layout) == 14464 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_KLOGK_SIZE + KSTUFF_FAKE_KEY_GENS_SIZE, "unexpected shared_area size");
 #else
-_Static_assert(sizeof(struct shared_area_layout) == 8296 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_KLOGK_SIZE, "unexpected non-OBS shared_area size");
+_Static_assert(sizeof(struct shared_area_layout) == 8296 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_KLOGK_SIZE + KSTUFF_FAKE_KEY_GENS_SIZE, "unexpected non-OBS shared_area size");
 #endif
 _Static_assert(sizeof(struct shared_area_layout) <= SHARED_AREA_SIZE, "shared_area must fit in configured mapping");

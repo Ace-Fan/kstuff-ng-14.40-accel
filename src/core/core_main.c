@@ -20,6 +20,7 @@
 #include <string.h>
 #include <time.h>
 #include "r0gdb.h"
+#include "diag.h"
 #include "offsets.h"
 #include "libkernel_getpid.h"
 #include "structs.h"
@@ -32,20 +33,6 @@
 
 #include <ps5/kernel.h>
 #include <ps5/klog.h>
-
-/* KSTUFF_DIAG_SLOW=1 reproduces ElKerninoStuff 0.1.5's debug settle
- * pauses (klog flush before a possible panic). v1.06 compiles them to
- * no-ops by default (src/core/diag.h), keeping the core_main arming window
- * under ~1s so it finishes before pldmgr's autoload burst; 0.1.5's
- * unconditional sleeps stretched that window to ~7.3s. */
-#ifndef KSTUFF_DIAG_SLOW
-#define KSTUFF_DIAG_SLOW 0
-#endif
-#if KSTUFF_DIAG_SLOW
-#define diag_settle(us) usleep(us)
-#else
-#define diag_settle(us) ((void)0)
-#endif
 
 __attribute__((noreturn)) void die(int line)
 {
@@ -589,43 +576,6 @@ int find_proc(const char* name)
 #if KSTUFF_KELF_NO_TF
 // Kernel address of the UELF shared area, for main.c's probe relay.
 uint64_t kstuff_shared_area_kernel;
-
-intptr_t kernel_get_vmem_entry(int pid, unsigned long addr);
-
-// The DR-based mprotect fix is gone on 14.xx, so widen each entry's max_protection (u16 at +0x66) and let the real mprotect update the page tables.
-int kstuff_widen_max_prot(int pid, uint64_t addr, uint64_t len, int prot)
-{
-    intptr_t entry = kernel_get_vmem_entry(pid, addr);
-    if(!entry)
-        return -1;
-    uint16_t want = (uint16_t)((prot & 7) | 1);
-    while(entry)
-    {
-        uint64_t start;
-        uint16_t prot_cur, max_prot;
-        uint32_t flags;
-        if(kernel_copyout(entry + 0x20, &start, sizeof(start)))
-            return -1;
-        if(start >= addr + len)
-            break;
-        if(kernel_copyout(entry + 0x64, &prot_cur, sizeof(prot_cur))
-        || kernel_copyout(entry + 0x66, &max_prot, sizeof(max_prot))
-        || kernel_copyout(entry + 0x140, &flags, sizeof(flags)))
-            return -1;
-        klog_printf("kstuff-ng: DIAG MP pid=%d start=0x%lx prot=0x%x max=0x%x flags=0x%x want=0x%x\n",
-            pid, (unsigned long)start, prot_cur, max_prot, flags, want);
-        // A zero max_protection means "kernel default"; OR-ing bits into it would narrow it.
-        if(max_prot && (max_prot & want) != want)
-        {
-            max_prot |= want;
-            if(kernel_copyin(&max_prot, entry + 0x66, sizeof(max_prot)))
-                return -1;
-        }
-        if(kernel_copyout(entry + 0x08, &entry, sizeof(entry)))
-            return -1;
-    }
-    return 0;
-}
 #endif
 
 static uint64_t remote_syscall(int pid, int nr,
@@ -634,10 +584,6 @@ static uint64_t remote_syscall(int pid, int nr,
                                uint64_t arg4, uint64_t arg5)
 {
     uint64_t args[6] = {arg0, arg1, arg2, arg3, arg4, arg5};
-#if KSTUFF_KELF_NO_TF
-    if(nr == SYS_mprotect)
-        kstuff_widen_max_prot(pid, arg0, arg1, (int)arg2);
-#endif
     uint64_t ret = kekcall(pid, nr, (uint64_t)args, 0, 0, 0, KEKCALL_REMOTE_SYSCALL);
 #if KSTUFF_KELF_NO_TF
     if(nr == SYS_mprotect && ret)
@@ -691,6 +637,9 @@ struct shellcore_patch
     uint64_t offset;
     char* data;
     size_t sz;
+    // Optional original bytes: skip the site unless the firmware matches.
+    char* expected;
+    size_t expected_sz;
 };
 
 /*
@@ -781,7 +730,11 @@ static void relocate_shellcore_patches(struct shellcore_patch* patches, size_t n
     static uint64_t start_nonreloc = (uint64_t)_start;
     uint64_t start = (uint64_t)_start;
     for(size_t i = 0; i < n_patches; i++)
+    {
         patches[i].data += start - start_nonreloc;
+        if(patches[i].expected)
+            patches[i].expected += start - start_nonreloc;
+    }
 }
 
 bool if_exists(const char *path) {
@@ -1109,10 +1062,19 @@ static int install_shellcore_fpkg_hook(
                                  &fpkg_umount_entry))
         return shellcore_fpkg_fail("fpkg scope: wrapper placeholders mismatch");
 
-    uint64_t wrapper_base = remote_syscall(
-        pid, SYS_mmap, 0, SHELLCORE_FPKG_WRAPPER_MAP_SIZE,
-        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
-        (uint64_t)-1, 0);
+    uint64_t wrapper_base = 0;
+    for(int attempt = 0; attempt < 25; attempt++)
+    {
+        wrapper_base = remote_syscall(
+            pid, SYS_mmap, 0, SHELLCORE_FPKG_WRAPPER_MAP_SIZE,
+            PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+            (uint64_t)-1, 0);
+        if(wrapper_base >= 0x10000 && wrapper_base < 0x0000800000000000ull)
+            break;
+        klog_printf("kstuff-ng: fpkg scope: wrapper mmap attempt %d ret=0x%lx\n",
+                    attempt, (unsigned long)wrapper_base);
+        usleep(20000);
+    }
     if(wrapper_base < 0x10000 || wrapper_base >= 0x0000800000000000ull)
         return shellcore_fpkg_fail("fpkg scope: wrapper mmap failed");
     if(remote_syscall(pid, SYS_mlock, wrapper_base,
@@ -1629,7 +1591,8 @@ static int scan_and_patch_rif_expiry(
     uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked)
 {
     enum {
-        CHUNK = 64 * 1024,
+        // copyout() rides the pipe buffer; keep each read below its capacity.
+        CHUNK = 4 * 1024,
         OVERLAP = 64,
         WINDOW_MAX = 0x800,
         JB_OFFSET = 5,
@@ -1723,6 +1686,70 @@ static int scan_and_patch_rif_expiry(
     return 0;
 }
 
+/* Every RifMgr ioctl result funnels through one mapping tail beginning with
+ * `mov eax,edi; test edi,edi; js+1; ret; lea ecx,[rax-0x80000000]`. Retail
+ * kernels reject the fake debug-RIF add-on there (StoreRif -> 0x80870003),
+ * so ShellCore never persists the add-on licence and PlayGo never mounts the
+ * DLC. Match the mapping tail by signature on every firmware; force success
+ * only when the signature is unique, so an unknown layout is left alone. */
+static int scan_and_patch_rif_ioctl_result(
+    int pid, uint64_t shellcore_base, uint64_t text_end,
+    uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked)
+{
+    // copyout() rides the pipe buffer; 4 KiB chunks stay well below its size.
+    enum { CHUNK = 4 * 1024, OVERLAP = 32, SIG_LEN = 9 };
+    static const unsigned char sig[SIG_LEN] = {
+        0x89, 0xF8, 0x85, 0xFF, 0x78, 0x01, 0xC3, 0x8D, 0x88
+    };
+    if(text_end <= shellcore_base)
+        return -1;
+    size_t scan_size = text_end - shellcore_base;
+    if(scan_size > 32 * 1024 * 1024)
+        scan_size = 32 * 1024 * 1024;
+    unsigned char* buf = mmap(0, CHUNK + OVERLAP,
+                              PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANON, -1, 0);
+    if(buf == MAP_FAILED)
+        return -1;
+
+    uint64_t site = 0;
+    int matches = 0;
+    for(size_t off = 0; off < scan_size; off += CHUNK)
+    {
+        size_t primary = scan_size - off;
+        if(primary > CHUNK)
+            primary = CHUNK;
+        size_t length = primary + OVERLAP;
+        if(off + length > scan_size)
+            length = scan_size - off;
+        if(phys_copyout(buf, shellcore_base + off, length, dmap, cr3))
+            continue;
+        for(size_t i = 0; i + SIG_LEN <= primary; i++)
+        {
+            if(memcmp(buf + i, sig, sizeof(sig)) != 0)
+                continue;
+            matches++;
+            if(!site)
+                site = off + i;
+        }
+    }
+    munmap(buf, CHUNK + OVERLAP);
+    if(!site || matches != 1)
+    {
+        if(matches > 1)
+            klog_printf("kstuff-ng: DIAG RIF ioctl result bypass skipped: %d matches\n", matches);
+        return 0;
+    }
+
+    const uint8_t patch[3] = { 0x31, 0xC0, 0xC3 };
+    if(lock_shellcore_range(pid, shellcore_base + site, sizeof(patch), locked)
+    || phys_copyin(shellcore_base + site, patch, sizeof(patch), dmap, cr3))
+        return -1;
+    klog_printf("kstuff-ng: DIAG RIF ioctl result bypass ShellCore+0x%lx\n",
+                (unsigned long)site);
+    return 0;
+}
+
 static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patches)
 {
     shellcore_patch_failure = 0;
@@ -1751,11 +1778,11 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
         return shellcore_fpkg_fail("fpkg scope: invalid ShellCore text segment");
     uint64_t text_end = shellcore_base + mod_info.segments[0].size;
     klog_printf("kstuff-ng: DIAG S1 shellcore pid=%d base=0x%lx size=0x%lx\n", pid,
-        (unsigned long)shellcore_base, (unsigned long)mod_info.segments[0].size); diag_settle(2000);
+        (unsigned long)shellcore_base, (unsigned long)mod_info.segments[0].size); diag_settle(120000);
     uint64_t cr3, dmap;
     if(get_proc_cr3(pid, &cr3, &dmap))
         return -1;
-    klog_printf("kstuff-ng: DIAG S2 shellcore cr3=0x%lx\n", (unsigned long)cr3); diag_settle(2000);
+    klog_printf("kstuff-ng: DIAG S2 shellcore cr3=0x%lx\n", (unsigned long)cr3); diag_settle(120000);
 
     struct shellcore_locked_pages locked = {0};
 
@@ -1768,25 +1795,47 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
                                  dmap, cr3, &locked))
         return shellcore_fpkg_fail("RIF expiry ShellCore patch failed");
 
+    if(scan_and_patch_rif_ioctl_result(pid, shellcore_base, text_end,
+                                       dmap, cr3, &locked))
+        return shellcore_fpkg_fail("RIF ioctl ShellCore patch failed");
+
     for(size_t i = 0; i < n_patches; i++)
     {
+        if(patches[i].expected)
+        {
+            unsigned char original[16];
+            if(patches[i].expected_sz > sizeof(original)
+            || lock_shellcore_range(pid, shellcore_base + patches[i].offset,
+                                    patches[i].expected_sz, &locked)
+            || phys_copyout(original, shellcore_base + patches[i].offset,
+                            patches[i].expected_sz, dmap, cr3))
+                return -1;
+            if(!shellcore_bytes_equal(original,
+                                      (const unsigned char*)patches[i].expected,
+                                      patches[i].expected_sz))
+            {
+                klog_printf("kstuff-ng: ShellCore patch %lu off=0x%lx skipped: original bytes differ\n",
+                    (unsigned long)i, (unsigned long)patches[i].offset);
+                continue;
+            }
+        }
         if(lock_shellcore_range(pid, shellcore_base + patches[i].offset,
                                 patches[i].sz, &locked))
             return -1;
         klog_printf("kstuff-ng: DIAG S3 patch %lu off=0x%lx sz=%lu\n", (unsigned long)i,
-            (unsigned long)patches[i].offset, (unsigned long)patches[i].sz); diag_settle(2000);
+            (unsigned long)patches[i].offset, (unsigned long)patches[i].sz); diag_settle(60000);
         if(phys_copyin(shellcore_base + patches[i].offset, patches[i].data, patches[i].sz, dmap, cr3))
             return -1;
     }
-    klog_printf("kstuff-ng: DIAG S4 %lu inline patches written; fpkg hook next\n", (unsigned long)n_patches); diag_settle(2000);
+    klog_printf("kstuff-ng: DIAG S4 %lu inline patches written; fpkg hook next\n", (unsigned long)n_patches); diag_settle(120000);
     if(install_fpkg_hook
     && install_shellcore_fpkg_hook(pid, shellcore_base, text_end,
                                   dmap, cr3, &locked))
         return -1;
-    klog_printf("kstuff-ng: DIAG S5 fpkg hook installed; power hooks next\n"); diag_settle(2000);
+    klog_printf("kstuff-ng: DIAG S5 fpkg hook installed; power hooks next\n"); diag_settle(120000);
     if(install_shellcore_power_hooks(pid, shellcore_base, text_end, dmap, cr3, &locked))
         return -1;
-    klog_printf("kstuff-ng: DIAG S6 power hooks installed\n"); diag_settle(2000);
+    klog_printf("kstuff-ng: DIAG S6 power hooks installed\n"); diag_settle(120000);
     return 0;
 }
 
@@ -2373,7 +2422,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         extern int kwrite20(uint64_t, uint64_t, uint64_t, uint32_t);
         kwrite20(rpipe, 0, 0x4000000000000000, 0);   /* cnt=0, empty */
         klog_printf("kstuff-ng: DIAG VARB pipe reset done; heartbeat\n");
-        diag_settle(120000);
+        usleep(120000);
         for(int hb = 0; hb < 30; hb++)
         {
             klog_printf("kstuff-ng: DIAG VARB heartbeat t=%dms\n", hb*100);
@@ -2384,8 +2433,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     }
 #endif
     klog_printf("kstuff-ng: DIAG fwver=0x%lx; entering CFI/int3-hook setup\n", (unsigned long)fwver);
-    klog_printf("kstuff-ng: DIAG H1 past-fwver (pipe fix held)\n");
-    diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG H1 past-fwver (pipe fix held)\n"); diag_settle(120000);
 
 #ifdef USE_INT3_SYSCALL_HOOK
     int is_kit = sceKernelIsTestKit() || sceKernelIsDevKit();
@@ -2435,12 +2483,12 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     for(int i = 2; i < 0x300; i += 2)
     {
         r0gdb_kmalloc(0x100);
-        if((i % 64) == 0) { klog_printf("kstuff-ng: DIAG H2loop i=%d ok\n", i); diag_settle(2000); }
+        if((i % 64) == 0) { klog_printf("kstuff-ng: DIAG H2loop i=%d ok\n", i); diag_settle(20000); }
     }
-    klog_printf("kstuff-ng: DIAG H3 kmalloc loop done\n"); diag_settle(10000);
+    klog_printf("kstuff-ng: DIAG H3 kmalloc loop done\n"); diag_settle(120000);
     kmalloc_add_block(KMALLOC_CHUNK_SIZE);
     uint64_t comparison_table_base = (uint64_t)kmalloc(131072);
-    klog_printf("kstuff-ng: DIAG H4 comparison_table alloc ok\n"); diag_settle(10000);
+    klog_printf("kstuff-ng: DIAG H4 comparison_table alloc ok\n"); diag_settle(120000);
     uint64_t comparison_table = ((comparison_table_base - 1) | 65535) + 1;
     uint8_t* comparison_table_data = mmap(0, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
     if(comparison_table_data == MAP_FAILED)
@@ -2450,7 +2498,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
             comparison_table_data[256*i+j] = 8*(1+(i>j)-(i<j));
     /* Keep each write within the known working 4 KiB pipe transfer limit. */
     copyin_chunks_or_die(comparison_table, comparison_table_data, 65536, 0x1000);
-    klog_printf("kstuff-ng: DIAG H5 comparison_table copyin ok\n"); diag_settle(10000);
+    klog_printf("kstuff-ng: DIAG H5 comparison_table copyin ok\n"); diag_settle(120000);
     munmap(comparison_table_data, 65536);
     uint64_t shared_area_kernel;
     if(comparison_table - comparison_table_base > SHARED_AREA_SIZE)
@@ -2477,7 +2525,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         die();
     uint64_t kernel_dmap = get_dmap_base();
     uint64_t kernel_cr3 = r0gdb_read_cr3();
-    klog_printf("kstuff-ng: DIAG H6 dmap=0x%lx cr3=0x%lx\n", (unsigned long)kernel_dmap, (unsigned long)kernel_cr3); diag_settle(10000);
+    klog_printf("kstuff-ng: DIAG H6 dmap=0x%lx cr3=0x%lx\n", (unsigned long)kernel_dmap, (unsigned long)kernel_cr3); diag_settle(120000);
 #if KSTUFF_DIAG_TEXTDUMP
     diag_text_dump(kernel_dmap, kernel_cr3);
     return 1;
@@ -2486,7 +2534,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     uint64_t dmem_pml4 = find_empty_pml4_index(1);
     if(uelf_pml4 == UINT64_MAX || dmem_pml4 == UINT64_MAX)
         die();
-    klog_printf("kstuff-ng: DIAG H7 pml4 slots uelf=%lu dmem=%lu\n", (unsigned long)uelf_pml4, (unsigned long)dmem_pml4); diag_settle(10000);
+    klog_printf("kstuff-ng: DIAG H7 pml4 slots uelf=%lu dmem=%lu\n", (unsigned long)uelf_pml4, (unsigned long)dmem_pml4); diag_settle(120000);
     uint64_t uelf_virt_base = (uelf_pml4 << 39) | (-1ull << 48);
     uint64_t dmem_virt_base = (dmem_pml4 << 39) | (-1ull << 48);
     uint64_t shared_area_user = uelf_virt_base + UELF_SHARED_AREA_OFFSET;
@@ -2595,7 +2643,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         kelf_bases[cpu] = (uint64_t)kelf;
         kelf_entries[cpu] = (uint64_t)entry;
     }
-    klog_printf("kstuff-ng: DIAG H8 kelf/uelf built for all cpus; installing IDT/TSS hooks\n"); diag_settle(10000);
+    klog_printf("kstuff-ng: DIAG H8 kelf/uelf built for all cpus; installing IDT/TSS hooks\n"); diag_settle(120000);
 #if KSTUFF_KELF_NO_TF
     // Sysent copies, the ShellCore sysentvec and later fpkg state are all allocated after the hooks go in; make sure one block holds them.
     {
@@ -2615,6 +2663,19 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     kmemcpy((char*)(IDT+16*2), (char*)&iret, 2);
     kmemcpy((char*)(IDT+16*2+6), (char*)&iret+2, 6);
 
+    // Arm every CPU's TSS IST stacks before repointing the global IDT gates.
+    // Otherwise a fault on another CPU can enter KELF while its TSS still
+    // holds the previous stack, panicking on a busy console.
+    for(int cpu = 0; cpu < NCPUS; cpu++)
+    {
+        uint64_t entry = kelf_entries[cpu];
+        kmemcpy((char*)TSS(cpu)+28+INT13_IST_INDEX*8, (char*)entry+8, 8);
+        kmemcpy((char*)TSS(cpu)+28+INT1_IST_INDEX*8, (char*)entry+24, 8);
+#ifdef USE_INT3_SYSCALL_HOOK
+        kmemcpy((char*)TSS(cpu)+28+INT3_IST_INDEX*8, (char*)entry+40, 8);
+#endif
+    }
+
     uint64_t entry0 = kelf_entries[0];
     kmemcpy((char*)IDT+16*13, (char*)entry0, 2);
     kmemcpy((char*)IDT+16*13+6, (char*)entry0+2, 6);
@@ -2629,23 +2690,13 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     kmemcpy((char*)IDT+16*3+4, &(uint8_t){INT3_IST_INDEX}, 1);
 #endif
 
-    for(int cpu = 0; cpu < NCPUS; cpu++)
-    {
-        uint64_t entry = kelf_entries[cpu];
-        kmemcpy((char*)TSS(cpu)+28+INT13_IST_INDEX*8, (char*)entry+8, 8);
-        kmemcpy((char*)TSS(cpu)+28+INT1_IST_INDEX*8, (char*)entry+24, 8);
-#ifdef USE_INT3_SYSCALL_HOOK
-        kmemcpy((char*)TSS(cpu)+28+INT3_IST_INDEX*8, (char*)entry+40, 8);
-#endif
-    }
-
     klog_printf("kstuff-ng: DIAG H9 IDT/TSS hooks installed (int1/int13%s)\n",
 #ifdef USE_INT3_SYSCALL_HOOK
         "/int3"
 #else
         ""
 #endif
-    ); diag_settle(10000);
+    ); diag_settle(120000);
 
 #if KSTUFF_KELF_NO_TF
     // A user int3 goes through KELF (CR3 swaps) and UELF without touching the syscall-table hook, so it splits a KELF fault from a bad jmp_int3.
@@ -2668,7 +2719,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         diag_watch_go = 1;
         usleep(200000);
 #endif
-        klog_printf("kstuff-ng: DIAG H9a user int3 through kelf/uelf\n"); diag_settle(10000);
+        klog_printf("kstuff-ng: DIAG H9a user int3 through kelf/uelf\n"); diag_settle(120000);
         __asm__ volatile("int3");
 #if KSTUFF_DIAG_MARKERS
         diag_watch_stop = 1;
@@ -2676,7 +2727,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
             pthread_join(diag_watch_td, 0);
         diag_watch_go = 0;
 #endif
-        klog_printf("kstuff-ng: DIAG H9b user int3 came back, SIGTRAP seen=%d\n", kelf_test_traps); diag_settle(10000);
+        klog_printf("kstuff-ng: DIAG H9b user int3 came back, SIGTRAP seen=%d\n", kelf_test_traps); diag_settle(120000);
     }
 #endif
 
@@ -2685,15 +2736,16 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 #ifdef USE_INT3_SYSCALL_HOOK
 #if KSTUFF_KELF_NO_TF
     // mprotect is widened at syscall entry in UELF (no debug-register watchpoint on 14.xx); other hooks still arm #DB and stay off.
-    static const int syscalls_to_hook_for_ps4[] = { SYS_getppid };
-    static const int syscalls_to_hook_for_ps5[] = { SYS_getppid, SYS_mprotect };
+    // execve is hooked so the app wire bit is set at syscall entry (no DR aslr_fix trap on 14.xx).
+    static const int syscalls_to_hook_for_ps4[] = { SYS_getppid, SYS_mprotect, SYS_execve };
+    static const int syscalls_to_hook_for_ps5[] = { SYS_getppid, SYS_mprotect, SYS_execve };
 #if KSTUFF_FPKG_P2
-    // FPKG nmount arms the SblPfs:sx poison and its exit frame disarms it; neither touches a debug register.
-    static const int extra_syscalls_to_hook_for_shellcore[] = { SYS_getppid, SYS_nmount, SYS_unmount };
+    // FPKG nmount arms the SblPfs:sx poison and its exit frame disarms it; ioctl emulates npdrm in UELF.
+    static const int extra_syscalls_to_hook_for_shellcore[] = { SYS_getppid, SYS_nmount, SYS_unmount, SYS_ioctl };
 #else
-    static const int extra_syscalls_to_hook_for_shellcore[] = { SYS_getppid };
+    static const int extra_syscalls_to_hook_for_shellcore[] = { SYS_getppid, SYS_ioctl };
 #endif
-    static const int num_syscalls_to_hook_for_ps4 = 1;
+    static const int num_syscalls_to_hook_for_ps4 = sizeof(syscalls_to_hook_for_ps4) / sizeof(syscalls_to_hook_for_ps4[0]);
     static const int num_syscalls_to_hook_for_ps5 = sizeof(syscalls_to_hook_for_ps5) / sizeof(syscalls_to_hook_for_ps5[0]);
     static const int num_extra_syscalls_to_hook_for_shellcore = sizeof(extra_syscalls_to_hook_for_shellcore) / sizeof(extra_syscalls_to_hook_for_shellcore[0]);
 #else
@@ -2766,7 +2818,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     }
 
     klog_printf("kstuff-ng: DIAG H10 sysent tables copied+patched (ps4=%d ps5=%d bytes, jmp_int3=0x%lx)\n",
-        ps4_sv_table_size, ps5_sv_table_size, (unsigned long)offsets.syscall_cfi_table_jmp_int3); diag_settle(10000);
+        ps4_sv_table_size, ps5_sv_table_size, (unsigned long)offsets.syscall_cfi_table_jmp_int3); diag_settle(120000);
 
     uint64_t fake_ps4_sv_table = (uint64_t)kmalloc(ps4_sv_table_size);
     uint64_t fake_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
@@ -2784,14 +2836,14 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     munmap(ps5_sv_table, ps5_sv_table_size);
     munmap(shellcore_ps5_sv_table, ps5_sv_table_size);
 
-    klog_printf("kstuff-ng: DIAG H11 fake sysent tables in kernel; swapping sysentvec (hooks go live)\n"); diag_settle(10000);
+    klog_printf("kstuff-ng: DIAG H11 fake sysent tables in kernel; swapping sysentvec (hooks go live)\n"); diag_settle(120000);
     if(copyin(offsets.sysentvec_ps4 + sv_table, &fake_ps4_sv_table, 8) != 8 ||
        copyin(offsets.sysentvec + sv_table, &fake_ps5_sv_table, 8) != 8)
         die();
-    klog_printf("kstuff-ng: DIAG H12 sysentvec swapped; calling hooked getppid\n"); diag_settle(10000);
+    klog_printf("kstuff-ng: DIAG H12 sysentvec swapped; calling hooked getppid\n"); diag_settle(120000);
     // getppid is hooked, so this drives our own syscall through jmp_int3 -> kelf int3 -> uelf and back.
     int hooked_ppid = getppid();
-    klog_printf("kstuff-ng: DIAG H13 hooked getppid returned %d\n", hooked_ppid); diag_settle(10000);
+    klog_printf("kstuff-ng: DIAG H13 hooked getppid returned %d\n", hooked_ppid); diag_settle(120000);
 
     char* fake_shellcore_sysentvec = mmap(0, 0x500, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0); // not actual size
     if (fake_shellcore_sysentvec == MAP_FAILED)
@@ -2816,7 +2868,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 
     if(copyin(shellcore_proc + offsets.p_sysent, &fake_sysentvec_for_shellcore, 8) != 8)
         die();
-    klog_printf("kstuff-ng: DIAG H14 shellcore sysentvec swapped (pid %d)\n", shellcore_pid); diag_settle(10000);
+    klog_printf("kstuff-ng: DIAG H14 shellcore sysentvec swapped (pid %d)\n", shellcore_pid); diag_settle(120000);
 #else
     copyin(offsets.sysentvec + 14, &(const uint16_t[1]){0xdeb7}, 2); //native sysentvec
     copyin(offsets.sysentvec_ps4 + 14, &(const uint16_t[1]){0xdeb7}, 2); //ps4 sysentvec
@@ -2825,7 +2877,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     // #GP handler; the no-TF CR0 chain lets it enter FPU state to emulate them.
     copyin(offsets.crypt_singleton_array + 11*8 + 2*8 + 6, &(const uint16_t[1]){0xdeb7}, 2); //crypt xts
     copyin(offsets.crypt_singleton_array + 11*8 + 9*8 + 6, &(const uint16_t[1]){0xdeb7}, 2); //crypt hmac
-    klog_printf("kstuff-ng: DIAG H15 crypt singletons poisoned (#GP hooks live)\n"); diag_settle(10000);
+    klog_printf("kstuff-ng: DIAG H15 crypt singletons poisoned (#GP hooks live)\n"); diag_settle(120000);
 
     // Restore the regular SIGTRAP handler after r0gdb tracing.
     struct sigaction sa;
@@ -2834,7 +2886,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 
     copyin(IDT+16*9+5, "\x8e", 1);
     copyin(IDT+16*179+5, "\x8e", 1);
-    klog_printf("kstuff-ng: DIAG H16 int9/int179 gates closed to userland; shellcore patches next\n"); diag_settle(10000);
+    klog_printf("kstuff-ng: DIAG H16 int9/int179 gates closed to userland; shellcore patches next\n"); diag_settle(120000);
 
 #if KSTUFF_DIAG_SKIP_SHELLCORE
     // Leaves only the kernel hooks live, to measure their stability apart from the ShellCore patch set.
@@ -2978,6 +3030,63 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
                         (unsigned long)name, (unsigned long)word, (unsigned long)handle);
     }
 #endif
+#if KSTUFF_KELF_NO_TF
+    {
+        // No-TF ASLR disable across 14.00-14.42 (ported from EchoStretch#123):
+        // - 14.00-14.20: "rtld stats lock" mtx in dynlib_obj_create (before self_parse_phdrs)
+        // - 14.22-14.42: "application lock" sx in exec_self_imgact's pre-ASLR helper (before VOP_UNLOCK)
+        uint64_t lock = 0, vop_fn = 0, vop_str = 0;
+        int is_mtx = 0;
+        switch(fwver)
+        {
+        case 0x1400:
+        case 0x1410: lock = kdata_base + 0x3070a18; vop_fn = kdata_base - 0x95a5d0; vop_str = kdata_base + 0xde67a0; is_mtx = 1; break;
+        case 0x1420: lock = kdata_base + 0x3071828; vop_fn = kdata_base - 0x95a590; vop_str = kdata_base + 0xde67a0; is_mtx = 1; break;
+        case 0x1422: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x634150; vop_str = kdata_base + 0x602e4e; break;
+        case 0x1423: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x634150; vop_str = kdata_base + 0x5d9f79; break;
+        case 0x1440: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x633120; vop_str = kdata_base + 0x5da5f1; break;
+        case 0x1442: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x633120; vop_str = kdata_base + 0x6e08d6; break;
+        }
+        if(lock && vop_fn && vop_str)
+        {
+            uint64_t name = kread8(lock);
+            uint64_t flags = kread8(lock + 8);
+            uint64_t word = kread8(lock + 0x18);
+            uint64_t guard = kdata_base + 0x2c6c310;
+            uint64_t guard_val = kread8(guard);
+            uint64_t vop_str_head = kread8(vop_str);
+            int name_ok = name >= kdata_base && name < kdata_base + 0x2800000
+                       && (is_mtx
+                           ? (kread8(name) == 0x61747320646c7472ull /* "rtld sta" */
+                           && kread8(name + 8) == 0x006b636f6c207374ull /* "ts lock\0" */)
+                           : (kread8(name) == 0x746163696c707061ull /* "applicat" */
+                           && kread8(name + 8) == 0x6b636f6c206e6f69ull /* "ion lock" */
+                           && !(kread8(name + 16) & 0xff)));
+            int aux_ok = is_mtx
+                       ? ((uint32_t)vop_str_head <= 3)
+                       : (vop_str_head == 0x646c6975422f3a57ull /* "W:/Build" */);
+            int lock_ok = name_ok
+                       && (flags & 0x10010) == 0x10000
+                       && (word == (is_mtx ? 4ull : 1ull) || (word >> 48) == 0xffff)
+                       && aux_ok
+                       && guard_val;
+            uint64_t aslr = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, aslr_notf);
+            uint64_t cfg[3] = { guard, vop_fn, vop_str };
+            if(lock_ok
+            && copyin(aslr + __builtin_offsetof(struct kstuff_aslr_notf, guard), cfg, sizeof(cfg)) == sizeof(cfg)
+            && copyin(aslr + __builtin_offsetof(struct kstuff_aslr_notf, lock), &lock, sizeof(lock)) == sizeof(lock))
+                klog_printf("kstuff-ng: DIAG ASLR no-TF armed on %s 0x%lx (fn=0x%lx)\n",
+                            is_mtx ? "rtld stats lock" : "application lock",
+                            (unsigned long)lock, (unsigned long)vop_fn);
+            else
+                klog_printf("kstuff-ng: DIAG ASLR no-TF skipped (name=0x%lx flags=0x%lx word=0x%lx guard=0x%lx aux=0x%lx)\n",
+                            (unsigned long)name, (unsigned long)flags, (unsigned long)word,
+                            (unsigned long)guard_val, (unsigned long)vop_str_head);
+        }
+        else
+            klog_printf("kstuff-ng: DIAG ASLR no-TF unsupported on fw 0x%lx\n", (unsigned long)fwver);
+    }
+#endif
 #if KSTUFF_KLOGK
     {
         // kern.msgbuf is Sony's "nanobug:PRIVLOG" ring in kdata .bss, not msgbufp (14.22 sysctl 0x806ba270 -> 0x809c02f0, appender
@@ -3038,6 +3147,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     }
 #endif
 #endif
+    r0gdb_restore_affinity();
     /* Warm up the A53 transport only after every core_main kernel R/W
      * operation has finished. kernel_copyout is process-global and not
      * thread-safe: starting the prewarm thread earlier raced H2/S3-S6 and
@@ -3045,7 +3155,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
      * the FPKG install never completed and games could not open). */
     { extern void fpkg_manager_prewarm_a53(void); extern void fpkg_manager_wait_prewarm(void);
       fpkg_manager_prewarm_a53(); fpkg_manager_wait_prewarm(); }
-    notify("Welcome To ElKerninoStuff 0.1.5\nPlayStation 5 FW: %x.%02x (%s)\nHistorical kstuff-ng creators & maintainers: EchoStretch, Drakmor, Pharaoh2k, ArkSama, Fuuko\nMaintained by Fenix46 and BreadJS",
+    notify("Welcome To ElKerninoStuff 0.1.7\nPlayStation 5 FW: %x.%02x (%s)\nHistorical kstuff-ng creators & maintainers: EchoStretch, Drakmor, Pharaoh2k, ArkSama, Fuuko\nMaintained by Fenix46 and BreadJS",
            (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
     return 0;
 }

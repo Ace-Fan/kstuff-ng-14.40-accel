@@ -126,7 +126,11 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
     {
         METRIC_INC(syscall_fself_dispatches);
         observe_syscall_armed(KSTUFF_SYSCALL_EXECVE);
+#if KSTUFF_KELF_NO_TF
+        handle_aslr_notf_execve(regs);
+#else
         handle_fself_syscall(regs);
+#endif
         RETURN_HANDLE_SYSCALL();
     }
     if(IS(dynlib_load_prx))
@@ -295,9 +299,9 @@ static int try_handle_gp_probe(uint64_t* regs)
         return 1;
 #endif
 #if KSTUFF_FPKG_P2
-    // The one-shot cleanup-mutex plant must win over any stale kms/lock tag left in r13/rcx.
+    // Per-scope cleanup-mutex plants (encoding scope slot in bits 8..10) must win over any stale kms/lock tag left in r13/rcx.
     for(int i = 0; i <= R15; i++)
-        if(regs[i] == KSTUFF_CLEANUP_MTX_POISON)
+        if((regs[i] & ~KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK) == KSTUFF_CLEANUP_MTX_POISON)
             return fpkg_p2_handle_cleanup_gp(regs, i);
 #endif
     int reg = -1;
@@ -363,11 +367,17 @@ static int try_handle_gp_probe(uint64_t* regs)
 
 static inline int handle_kernel_trap_fast(uint64_t* regs, uint64_t rip)
 {
+#if KSTUFF_KELF_NO_TF
+    if(try_handle_aslr_notf_return(regs))
+        return 1;
+#endif
 #if KSTUFF_FPKG_P2
     if(try_handle_fpkg_p2_return(regs))
         return 1;
 #endif
 #if KSTUFF_KELF_NO_TF
+    if(try_handle_aslr_notf_gp(regs))
+        return 1;
     if(try_handle_gp_probe(regs))
         return 1;
 #endif
@@ -454,6 +464,9 @@ void handle(uint64_t* regs)
     // A handover or heal leaves "auth sm sx" natively free; re-plant the hook as soon as anything enters UELF.
     fself_p3_rearm();
 #endif
+#if KSTUFF_KELF_NO_TF
+    aslr_notf_rearm();
+#endif
     if(__builtin_expect(!initial_from_user && !initial_from_copyio, 1)
     && __builtin_expect(rip != (uint64_t)syscall_before && rip != (uint64_t)doreti_iret, 1)
     && __builtin_expect(intno != 3, 1))
@@ -468,11 +481,20 @@ void handle(uint64_t* regs)
     else if(!initial_from_user && !initial_from_copyio
          && intno == 3 && kpeek64(regs[RSP]) == (uint64_t)syscall_after)
     {
-        int sysno = kpeek64(kpeek64(regs[RDI]+td_frame) + iret_rax);
+        uint64_t frame = kpeek64(regs[RDI] + td_frame);
+        uint32_t sysno = (uint32_t)kpeek64(frame + iret_rax);
+        // Indirect syscall(N, ...) / __syscall(N, ...) keep tf_rax == 0 or 198
+        // while cpu_fetch_syscall_args dispatches sv_table[tf_rdi].sy_call.
+        if(sysno == 0 || sysno == 198)
+            sysno = (uint32_t)kpeek64(frame + iret_rdi);
         uint64_t proc = kpeek64(regs[RDI]+td_proc);
         uint64_t proc_sysent = kpeek64(proc + (uint64_t)p_sysent);
         int is_ps4 = (proc_sysent == (uint64_t)sysentvec_ps4);
-        regs[RAX] = (uint64_t)(is_ps4 ? sysents_ps4 : sysents) + sysno * sizeof(struct sysent);
+        uint32_t sv_size = 0;
+        if(copy_u32_from_kernel(&sv_size, proc_sysent + __builtin_offsetof(struct sysentvec, sv_size))
+        || !sv_size || sysno >= sv_size)
+            sysno = 0;
+        regs[RAX] = (uint64_t)(is_ps4 ? sysents_ps4 : sysents) + (uint64_t)sysno * sizeof(struct sysent);
         regs[RIP] = kpeek64(regs[RAX] + __builtin_offsetof(struct sysent, sy_call));
         handle_syscall(regs, 1);
     }

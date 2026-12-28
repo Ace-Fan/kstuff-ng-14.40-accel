@@ -28,49 +28,49 @@ struct fpkg_firmware_profile {
     uint64_t phase3_callback, phase4_callback, worker, mailbox;
     uint32_t worker_offset, pending_offset;
     uint16_t pfs_xts_offset, pfs_cmac_offset;
-    /* ppfs_cleanup_kthread_resume, as a signed delta from sceSblServiceMailbox
-     * (profile->mailbox): cleanup_abs - mailbox_abs. For 14.40/14.42 that is
-     * 0xffffffff80581af0 - 0xffffffff807adec0 = -0x22c3d0 (i.e. worker+0x470).
-     * The original PR #28 constant was mailbox-relative; storing only +0x470
-     * here made the resume jump land at 0xffffffff807ae330 instead of the
-     * cleanup function, so every 14.40 rest-mode wake froze inside the call.
-     * Other firmwares below still carry unverified worker-relative values. */
+    /* ppfs_cleanup_kthread_resume, as a signed delta from the profile's
+     * relocated worker address (not from mailbox). Verified present and
+     * byte-identical (same prologue, same +0x188/+0x1a0/+0x198 offsets) in
+     * the kernel ELF of 14.10, 14.22, 14.23, 14.40 and 14.42; 14.00 and
+     * 14.20 have no available kernel ELF and remain unverified. PR #28 found
+     * it only on 14.42, but the native worker path it replaces does not
+     * return for synthetic-plaintext mounts on any firmware. */
     int32_t cleanup_kthread_resume_delta;
 };
 static const struct fpkg_firmware_profile fpkg_firmware_profiles[] = {
-    /* 14.00/14.10: 14.10 verified against kernel_1410.elf; shared 14.00/14.10
-     * A53/MSGBUF layout from a53_1400.elf. */
+    /* 14.00: worker and cleanup_resume (worker + 0x470 = 0xffffffff80581280)
+     * come from upstream 8efd128 relocation-table mapping; no local
+     * kernel_1400.elf to verify them against. */
     {0x1400U, 0x6a09b0U, 0x6a13a2U, 0x6a1086U,
      0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
      FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
      FPKG_VERIFY_SUCCESS_PACKED_STACK_150,
      UINT64_C(0xffffffff80210000), UINT64_C(0xffffffff80ef0000),
      UINT64_C(0xffffffff83bda778), UINT64_C(0xffffffff804655a0),
-     UINT64_C(0xffffffff804655a8), UINT64_C(0xffffffff80581280),
+     UINT64_C(0xffffffff804655a8), UINT64_C(0xffffffff80580e10),
      UINT64_C(0xffffffff807acf10), 0x198U, 0x1a0U,
-     0x474U, 0x478U, -0x9b0},
+     0x474U, 0x478U, 0x470},
     {0x1410U, 0x6a09b0U, 0x6a13a2U, 0x6a1086U,
      0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
      FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
      FPKG_VERIFY_SUCCESS_PACKED_STACK_150,
      UINT64_C(0xffffffff80210000), UINT64_C(0xffffffff80ef0000),
      UINT64_C(0xffffffff83bda778), UINT64_C(0xffffffff80469ba0),
-     UINT64_C(0xffffffff80469ba8), UINT64_C(0xffffffff80581280),
+     UINT64_C(0xffffffff80469ba8), UINT64_C(0xffffffff80580e10),
      UINT64_C(0xffffffff807acf10), 0x198U, 0x1a0U,
-     0x474U, 0x478U, -0x9b0},
+     0x474U, 0x478U, 0x470},
+    /* 14.20: phase3/4, worker, mailbox and cleanup_resume verified against
+     * 1420_kernel.elf (EchoStretch/kstuff-ng#124; worker + 0x470 =
+     * 0xffffffff805812c0). */
     {0x1420U, 0x6a09b0U, 0x6a13a2U, 0x6a1086U,
      0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
      FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
      FPKG_VERIFY_SUCCESS_PACKED_STACK_150,
      UINT64_C(0xffffffff80210000), UINT64_C(0xffffffff80ef0000),
-     UINT64_C(0xffffffff83bda778), UINT64_C(0xffffffff80469ba0),
-     UINT64_C(0xffffffff80469ba8), UINT64_C(0xffffffff80581280),
+     UINT64_C(0xffffffff83bda778), UINT64_C(0xffffffff804654f0),
+     UINT64_C(0xffffffff804654f8), UINT64_C(0xffffffff80580e50),
      UINT64_C(0xffffffff807ad0b0), 0x198U, 0x1a0U,
-     0x474U, 0x478U,
-     /* Not verified against a 14.20 kernel ELF; reused from 14.22's
-      * byte-identical function, whose delta from mailbox also held for
-      * 14.40/14.42 despite a different mailbox address. */
-     0x470},
+     0x474U, 0x478U, 0x470},
     {0x1422U, 0x6a09b0U, 0x6a13a2U, 0x6a1086U,
      0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
      FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
@@ -86,9 +86,9 @@ static const struct fpkg_firmware_profile fpkg_firmware_profiles[] = {
      FPKG_VERIFY_SUCCESS_PACKED_STACK_150,
      UINT64_C(0xffffffff80210000), UINT64_C(0xffffffff80ef0000),
      UINT64_C(0xffffffff83bda778), UINT64_C(0xffffffff804655a0),
-     UINT64_C(0xffffffff804655a8), UINT64_C(0xffffffff80581280),
+     UINT64_C(0xffffffff804655a8), UINT64_C(0xffffffff80581230),
      UINT64_C(0xffffffff807ad6a0), 0x198U, 0x1a0U,
-     0x474U, 0x478U, 0x420},
+     0x474U, 0x478U, 0x470},
     {0x1440U, 0x6a0a40U, 0x6a1432U, 0x6a1116U,
      0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
      FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
@@ -97,7 +97,7 @@ static const struct fpkg_firmware_profile fpkg_firmware_profiles[] = {
      UINT64_C(0xffffffff83bda878), UINT64_C(0xffffffff80467290),
      UINT64_C(0xffffffff80467298), UINT64_C(0xffffffff80581680),
      UINT64_C(0xffffffff807adec0), 0x198U, 0x1a0U,
-     0x474U, 0x478U, -0x22c3d0},
+     0x474U, 0x478U, 0x470},
     {0x1442U, 0x6a0a40U, 0x6a1432U, 0x6a1116U,
      0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
      FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
@@ -106,7 +106,7 @@ static const struct fpkg_firmware_profile fpkg_firmware_profiles[] = {
      UINT64_C(0xffffffff83bda878), UINT64_C(0xffffffff80467460),
      UINT64_C(0xffffffff80467468), UINT64_C(0xffffffff80581680),
      UINT64_C(0xffffffff807adec0), 0x198U, 0x1a0U,
-     0x474U, 0x478U, -0x22c3d0},
+     0x474U, 0x478U, 0x470},
 };
 static const struct fpkg_firmware_profile* fpkg_firmware_profile_for(uint32_t firmware)
 {

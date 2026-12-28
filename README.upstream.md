@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.1.5-a78bfa?style=for-the-badge&labelColor=171b2b" alt="ElKerninoStuff 0.1.5">
+  <img src="https://img.shields.io/badge/version-0.1.7-a78bfa?style=for-the-badge&labelColor=171b2b" alt="ElKerninoStuff 0.1.7">
   <a href="#compatibility"><img src="https://img.shields.io/badge/PS5-14.23_no--TF-67e8f9?style=for-the-badge&labelColor=171b2b" alt="PS5 firmware 14.23 no-TF - see compatibility"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-c4b5fd?style=for-the-badge&labelColor=171b2b" alt="GPL-3.0 license"></a>
 </p>
@@ -23,7 +23,7 @@
 
 ---
 
-**ElKerninoStuff 0.1.5** is a community continuation and rebrand of **[kstuff-ng](https://github.com/EchoStretch/kstuff-ng)**, built on **[sleirsgoevy's original kstuff](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb)** in the `bd-jb` branch of `ps4jb-payloads`. The project keeps the FPKG/FSELF kernel and shell patch architecture of its historical kstuff-ng creators and maintainers while continuing development in this branch.
+**ElKerninoStuff 0.1.7** is a community continuation and rebrand of **[kstuff-ng](https://github.com/EchoStretch/kstuff-ng)**, built on **[sleirsgoevy's original kstuff](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb)** in the `bd-jb` branch of `ps4jb-payloads`. The project keeps the FPKG/FSELF kernel and shell patch architecture of its historical kstuff-ng creators and maintainers while continuing development in this branch.
 
 ## What it does
 
@@ -43,7 +43,7 @@ ElKerninoStuff provides kernel and shell patches for **fake packages (FPKGs)** a
 ## Getting started
 
 1. **Check compatibility.** Confirm your console firmware and loader are suitable for the release you intend to use.
-2. **Download the payload.** Get **`kstuff.elf`** (and its matching **`kstuff.elf.sha256`**) from the [latest release](https://github.com/EchoStretch/kstuff-ng/releases/latest).
+2. **Download the payload.** Get **`kstuff.elf`** (and its matching **`kstuff.elf.sha256`**) from the [latest release](https://github.com/Fenix46/kstuff-ng-14.xx/releases/latest).
 3. **Load the payload.** Use your existing exploit's compatible ELF-loading workflow to launch the downloaded ELF.
 4. **Wait for FPKG readiness.** Allow patch installation to finish before launching an FPKG. The success notification begins with **`FPKG patch installed successfully`** and can include the successful attempt numbers.
 
@@ -58,6 +58,14 @@ ElKerninoStuff  ->  shadowmountplus  ->  nanodns  ->  ftpsrv
 ```
 
 This is a startup-order recommendation for that combination, not a list of build dependencies.
+
+### Payload Manager source URL
+
+To receive updates directly inside PS5 Payload Manager, open **Settings -> Manage Sources -> Add Source** and paste:
+
+```text
+https://github.com/Fenix46/kstuff-ng-14.xx/releases/latest/download/repo.json
+```
 
 <details>
 <summary><strong>Verify your download on Windows</strong></summary>
@@ -74,7 +82,7 @@ Compare the calculated hash with the first field in the accompanying `kstuff.elf
 
 ## Compatibility
 
-**ElKerninoStuff 0.1.5** is the 14.23 no-TF continuation of kstuff-ng. On retail PS5 14.23 it deploys the alias-L2/DMA A53 bootstrap, the no-TF FPKG P2 hooks, and the no-TF FSELF P3 hooks. FPKG installation and a Minecraft `PPSA17221` 01.059.000 launch have been verified on retail hardware; other titles and older firmware paths inherit their upstream kstuff-ng status.
+**ElKerninoStuff 0.1.7** is the 14.23 no-TF continuation of kstuff-ng. On retail PS5 14.23 it deploys the alias-L2/DMA A53 bootstrap, the no-TF FPKG P2 hooks, and the no-TF FSELF P3 hooks. FPKG installation and a Minecraft `PPSA17221` 01.059.000 launch have been verified on retail hardware; other titles and older firmware paths inherit their upstream kstuff-ng status.
 
 The 14.xx alias-L2 bootstrap uses an event-driven race spin instead of fixed 8 s spins, a merged A53 pre-read for the L1/L2/dispatch window, a combined exec/dispatch readback and no redundant cache-eviction read. The author measured FPKG patch installation dropping from about 51 s to about 20 s on a retail PS5.
 
@@ -154,7 +162,7 @@ Build the `ps5-payload-sdk` from source (`master` commit `dfcd88c` or newer, whi
 With the SDK and SQLite prepared:
 
 ```sh
-git clone --recurse-submodules https://github.com/Fenix46/kstuff-ng.git ElKerninoStuff
+git clone --recurse-submodules https://github.com/Fenix46/kstuff-ng-14.xx.git ElKerninoStuff
 cd ElKerninoStuff
 make -j"$(nproc)"
 ```
@@ -171,6 +179,7 @@ The output is **`kstuff.elf`** in the repository root. To reproduce a specific p
 | `KSTUFF_KELF_NO_TF` | `1` | 14.xx no-TF trap path. |
 | `KSTUFF_FPKG_P2` | `1` | No-TF FPKG hooks (needs `KSTUFF_KELF_NO_TF=1`). |
 | `KSTUFF_FSELF_P3` | `1` | No-TF FSELF hooks (needs `KSTUFF_KELF_NO_TF=1`). |
+| `KSTUFF_P3_FILE_LOG` | `0` | Set to `1` to mirror 14.xx P3 diagnostic lines to `/data/kstuff_p3.log`. |
 | `KSTUFF_FSELF_P3_NOXO` | `1` | Keeps fake-signed modules off the execute-only path. |
 | `FPKG_A53_LD` | SDK `clang -fuse-ld=lld -Wl,--image-base=0` | Linker for the A53 FPKG worker. |
 | `FPKG_RESUME_TIMEOUT_US` | `60000000` | Sets the compiled FPKG resume timeout in microseconds. |
@@ -200,11 +209,11 @@ The NG build uses the root Makefile. The older kstuff-lite build script and debu
 | **`app.db patch failed`** | Capture the SQLite error text along with the payload version and the preceding initialization logs. |
 | **Problems after rest mode** | Include whether the failure occurred during suspend, resume, or the next app launch, and attach the `kstuff-ng: fpkg-resume:` logs if available. |
 
-For [bug reports](https://github.com/EchoStretch/kstuff-ng/issues), include the **release tag or commit**, **firmware**, **console type**, **exploit/loader**, **payload order**, reproducible steps, and relevant logs. Identify whether you used a prebuilt release or a custom build, and list any changed build options.
+For [bug reports](https://github.com/Fenix46/kstuff-ng-14.xx/issues), include the **release tag or commit**, **firmware**, **console type**, **exploit/loader**, **payload order**, reproducible steps, and relevant logs. Identify whether you used a prebuilt release or a custom build, and list any changed build options.
 
 ## Credits
 
-**ElKerninoStuff 0.1.5** is a community continuation and rebrand of **kstuff-ng**, itself built on sleirsgoevy's original kstuff.
+**ElKerninoStuff 0.1.7** is a community continuation and rebrand of **kstuff-ng**, itself built on sleirsgoevy's original kstuff.
 
 **Historical kstuff-ng creators and maintainers** — the people who built and maintained the project ElKerninoStuff is based on:
 
@@ -219,7 +228,7 @@ For [bug reports](https://github.com/EchoStretch/kstuff-ng/issues), include the 
 
 Additional thanks to **[zecoxao](https://github.com/zecoxao)**, **[flatz](https://github.com/flatz)**, **[idlesauce](https://github.com/idlesauce)**, **[buzzer-re](https://github.com/buzzer-re)**, **[Al-Azif](https://github.com/Al-Azif)**, and everyone who contributed code, testing, and fixes to the historical project.
 
-**ElKerninoStuff 0.1.5 maintainers:** **[Fenix46](https://github.com/Fenix46)** and **BreadJS**.
+**ElKerninoStuff 0.1.7 maintainers:** **[Fenix46](https://github.com/Fenix46)** and **BreadJS**.
 
 Related work: [kstuff-lite](https://github.com/EchoStretch/kstuff-lite). Crypto dependencies: [BearSSL](https://www.bearssl.org/) and [Intel ISA-L Crypto](https://github.com/intel/isa-l_crypto).
 
