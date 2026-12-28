@@ -176,10 +176,17 @@ static uint64_t g_transport_opens;
 static uint64_t g_elapsed_ticks;
 static int g_lane0_publication_uncertain;
 static int g_critical_notification_sent;
-static const char *g_last_alias_error = "none";
+static char g_last_alias_error[192] = "none";
 
 const char *a53_transport_last_alias_error(void) {
-    return g_last_alias_error ? g_last_alias_error : "none";
+    return g_last_alias_error[0] ? g_last_alias_error : "none";
+}
+
+static void set_alias_error(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    (void)vsnprintf(g_last_alias_error, sizeof(g_last_alias_error), fmt, args);
+    va_end(args);
 }
 static int direct_lane_layout_supported(void);
 
@@ -2206,14 +2213,21 @@ static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
     uint64_t bad_idle_since_ms = 0;
     int bad_idle_active = 0;
     int bad_worker_idle = 0;
+    uint32_t last_magic = 0, last_psz = 0, last_marker = 0, last_counters = 0;
+    uint64_t last_nonce = 0;
+    uint32_t last_pending = 0xffffffffU;
     for (int polls = 0;; ++polls) {
         uint8_t hdr[ALIAS_1423_EMPTY_REPLY_SIZE];
         uint32_t magic = 0, packet_size = 0, text_size = 0;
-        if (kernel_copyout(reply, hdr, sizeof(hdr)) != 0)
+        if (kernel_copyout(reply, hdr, sizeof(hdr)) != 0) {
+            set_alias_error("reply copyout failed");
             return -1;
+        }
         memcpy(&magic, hdr, sizeof(magic));
         memcpy(&packet_size, hdr + 8, sizeof(packet_size));
         memcpy(&text_size, hdr + 0x60, sizeof(text_size));
+        last_magic = magic;
+        last_psz = packet_size;
         const uint64_t now_ms = have_clock ? alias_1423_now_ms() : 0;
         const uint64_t elapsed_ms = have_clock ? (now_ms - start_ms) : (uint64_t)polls;
         if (magic == DECI5S_MAGIC) {
@@ -2221,6 +2235,9 @@ static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
                 struct fpkg_bootstrap_deci_result deci;
                 struct fpkg_bootstrap_worker_result decoded;
                 memcpy(&deci, hdr + 0x58, sizeof(deci));
+                last_nonce = deci.nonce;
+                last_marker = deci.marker;
+                last_counters = deci.counters;
                 if (fpkg_bootstrap_decode_deci_result(
                         &deci, worker_nonce, &decoded) == 0) {
                     if (worker_out)
@@ -2230,15 +2247,24 @@ static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
                 uint32_t pending = 0;
                 if (kread32_checked(g_mp4sc + MP4_TASK_PENDING_OFF,
                                     &pending) == 0 &&
-                    (pending & 0xffffU) == 0) {
+                    (last_pending = pending, (pending & 0xffffU) == 0)) {
                     if (have_clock) {
                         if (!bad_idle_active) {
                             bad_idle_active = 1;
                             bad_idle_since_ms = now_ms;
                         } else if (now_ms - bad_idle_since_ms >= INVALID_WORKER_IDLE_MS) {
+                            set_alias_error(
+                                "worker bad reply m=0x%x psz=0x%x mk=0x%x c=0x%x p=0x%x n=%d ms=%lu",
+                                last_magic, last_psz, last_marker, last_counters,
+                                last_pending, last_nonce == worker_nonce,
+                                (unsigned long)elapsed_ms);
                             return -1;
                         }
                     } else if (++bad_worker_idle >= INVALID_WORKER_IDLE_MS) {
+                        set_alias_error(
+                            "worker bad reply m=0x%x psz=0x%x mk=0x%x c=0x%x p=0x%x n=%d",
+                            last_magic, last_psz, last_marker, last_counters,
+                            last_pending, last_nonce == worker_nonce);
                         return -1;
                     }
                 } else {
@@ -2251,8 +2277,15 @@ static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
                 return 0;
             }
         }
-        if (elapsed_ms >= MAX_MS)
+        if (elapsed_ms >= MAX_MS) {
+            (void)kread32_checked(g_mp4sc + MP4_TASK_PENDING_OFF, &last_pending);
+            set_alias_error(
+                "%s timeout m=0x%x psz=0x%x p=0x%x ms=%lu",
+                worker_nonce ? "worker" : "read",
+                last_magic, last_psz, last_pending,
+                (unsigned long)elapsed_ms);
             return -1;
+        }
         usleep(elapsed_ms < FAST_POLL_MS ? 200U : 1000U);
     }
 }
@@ -2272,13 +2305,13 @@ static int a53_transport_alias_send_1423(
     int fd = -1, kq = -1, result = -1;
     if (have_worker_out)
         *have_worker_out = 0;
-    g_last_alias_error = "none";
+    set_alias_error("none");
     if (!g_initialized || !request ||
         request_size < sizeof(struct deci5s_cmd_hdr) ||
         request_size > 0x1000U ||
         (polled_text && worker_nonce) ||
         (spin_ms && spin_off > 0x200000U - sizeof(uint32_t))) {
-        g_last_alias_error = "alias_send invalid args";
+        set_alias_error("alias_send invalid args");
         return -1;
     }
     a53_transport_shutdown();
@@ -2324,8 +2357,9 @@ static int a53_transport_alias_send_1423(
     if (polled_text || worker_nonce) {
         if (alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF,
                                   polled_text, worker_nonce, worker_out) != 0) {
-            g_last_alias_error = worker_nonce ? "polled worker reply missing"
-                                              : "polled read reply missing";
+            if (strcmp(g_last_alias_error, "none") == 0)
+                set_alias_error("%s", worker_nonce ? "polled worker reply missing"
+                                                   : "polled read reply missing");
             klog_printf("kstuff-ng: fpkg: [!] alias-1423 %s\n",
                         g_last_alias_error);
             goto out;
@@ -2333,7 +2367,7 @@ static int a53_transport_alias_send_1423(
         if (worker_nonce && worker_out && have_worker_out)
             *have_worker_out = 1;
         if (wait_coredump_task_idle() != 0) {
-            g_last_alias_error = "coredump task did not go idle";
+            set_alias_error("coredump task did not go idle");
             klog_printf("kstuff-ng: fpkg: [!] %s\n", g_last_alias_error);
             goto out;
         }
@@ -2388,13 +2422,14 @@ static int a53_transport_alias_send_1423(
             if (!reply_complete &&
                 alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF,
                                       1U, 0, NULL) != 0) {
-                g_last_alias_error = "polled race reply missing";
+                if (strcmp(g_last_alias_error, "none") == 0)
+                    set_alias_error("polled race reply missing");
                 klog_printf("kstuff-ng: fpkg: [!] alias-1423 %s\n",
                             g_last_alias_error);
                 goto out;
             }
             if (wait_coredump_task_idle() != 0) {
-                g_last_alias_error = "raced coredump task did not go idle";
+                set_alias_error("raced coredump task did not go idle");
                 klog_printf("kstuff-ng: fpkg: [!] %s\n", g_last_alias_error);
                 goto out;
             }
@@ -2408,7 +2443,7 @@ static int a53_transport_alias_send_1423(
         if (events == 1 && (event.flags & EV_ERROR) == 0)
             result = 0;
         else
-            g_last_alias_error = "race kevent failed/timeout";
+            set_alias_error("race kevent failed/timeout");
     }
 out:
     if (fd >= 0) {
