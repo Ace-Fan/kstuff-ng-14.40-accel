@@ -28,56 +28,33 @@
 ---
 
 > [!NOTE]
-> **Accel fork build (v1.06 base)** — see [Accel fork: faster 14.xx FPKG load](#accel-fork-faster-14xx-fpkg-load) below. This branch is upstream **v1.06** with only the 14.xx alias-L2 FPKG install path accelerated (about 45 s → 8.5 s on 14.40). Everything else is unchanged from upstream v1.06.
+> **Accel fork build (`v106-accel`)** — see [Accel fork: faster 14.xx FPKG load](#accel-fork-faster-14xx-fpkg-load) below. This branch tracks **EchoStretch/kstuff-ng `main`** and layers a few accel-only knobs and diagnostics on top of upstream's own 14.xx FPKG perf series.
 
 ## Accel fork: faster 14.xx FPKG load
 
-This branch (`v106-accel`) starts from [EchoStretch/kstuff-ng v1.06](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.06) and speeds up the 14.23/14.40 FPKG install path (alias-L2 race + GET_MMU dispatch gate). Compatibility, FSELF hooks, rest-mode handling and the rest of the payload are unchanged.
+This branch (`v106-accel`) is upstream **EchoStretch/kstuff-ng `main`** (synced to `60a5937`, which includes the 14.xx FPKG perf series: stock alias window reuse, polled race/worker replies, merged exec+dispatch PTE readback, dropped redundant test race, trimmed readback windows, configurable race copy size) plus a small accel layer:
 
-What changed:
-
-1. **Race spin exits early.** `a53_transport_alias_send_1423()` no longer spins the full 8000 ms window: after the coredump event becomes readable it keeps overwriting the builder word for `ALIAS_RACE_GRACE_MS` (default 10 ms) and stops. Every race now ends with `end=grace`, `events=1`.
-2. **`ALIAS_RACE_COPY_SIZE` (default `0x2000`).** The command-1 load only copies the region covering the `0x4044` read (upstream copied `0x171140` bytes), cutting each race event from ~2.9 s to ~1.03 s.
-3. **Merged pre-flight read + merged readback.** L1[1], L2[0x1C0/0x1C8/0x1C9] and the GET_BACKTRACE / GET_MMU dispatch window are read in a single A53 roundtrip; the 4 races (exec → disp → test → gate) run back to back and are verified by one merged `0x1C478`-byte readback with up to 3 retries.
-4. **Turbo asset** (`KSTUFF_SKIP_RACE_VERIFY=1`, default `0`): skips that merged readback. The worker's own write-readback of the 4 FPKG records, its dispatch-window restore readback, and the nonce/marker/status/index/verified/publications reply check are still enforced.
-5. **Timing log** (diagnostic only): P3 file/klog writer threads start at `main()` entry and the install path emits `DIAG ALIAS phase=...`, `DIAG RACE spin_off=...` and `DIAG INSTALL result=... total_ms=...` through `kstuff_p3_log()` into `/data/kstuff_p3.log`.
-6. **macOS host build fixes** in the Makefile (`KELF_LD`, host pattern-rule order, `HOSTCC/HOSTAR/HOSTSTRIP/HOSTOBJCOPY` overridable).
-
-Measured on 14.40 retail (autoload 8/8, no freeze, no rollback):
-
-| Phase | stable | turbo |
-|---|---|---|
-| Pre-flight (merged read + checks + blob upload) | ~2.0 s | ~2.0 s |
-| 4 × race (`event_ms` 1010–1020, `spin_end_ms` 1020–1030) | 4.16 s | 4.16 s |
-| Merged readback (`test_ok=exec_ok=disp_ok=gate_ok=1`) | 1.18 s | — |
-| Worker invocation | 1.05 s | 1.05 s |
-| **`DIAG INSTALL result=0 total_ms`** | **8491 ms** | **7494 ms** (boot) / 8658 ms (wake) |
-
-Hardware status:
-
-- **stable**: cold boot ok (8/8 autoload, install `8491 ms`, readback `test_ok/exec_ok/disp_ok/gate_ok=1`, 0 retries). Standby→wake not re-run on this exact asset (turbo, same code with the readback kept, passed it).
-- **turbo**: cold boot ok (`7494 ms`) and standby→wake ok (`state=300 → state=1000 → wake gate req=0x1 → DIAG INSTALL result=0 total_ms=8658 → request=0x1 confirmed`, wake trace `worker-kekcall-done pending=0`).
-
-> [!WARNING]
-> Known limit of the turbo asset: it skips the post-race readback, so a race that did not land (or landed partially) is detected only afterwards, via the worker response magic/nonce/counters. That failure path normally reports `worker invocation failed` / `worker result invalid` and requires a reboot; a dirty A53 page-table entry from a partial write can hang the current session until a power cycle. Page-table writes are RAM state rebuilt on boot, so a reboot is always recoverable.
+1. **`KSTUFF_ALIAS_RACE_COPY_SIZE` default `0x2000`** (upstream default `0x171140`). Validated on 14.40 retail; override back to `0x171140` (or `0xC0000`) if you hit S3 wake issues, e.g. on 14.42.
+2. **Turbo build** (`KSTUFF_SKIP_RACE_VERIFY=1`, default `0`): skips the post-race merged PTE readback and gate readback. The worker's own record readback, dispatch-window restore readback and the nonce/marker/status/index/verified/publications reply checks stay enforced.
+3. **Timing log** (diagnostic only): P3 file/klog writers start at `main()` entry (`KSTUFF_P3_FILE_LOG=1` for the file side) and the install path emits `DIAG ALIAS phase=...`, `DIAG RACE spin_off=... copy=... consumed=... consumed_ms=...` and `DIAG INSTALL result=... total_ms=...` into `/data/kstuff_p3.log`.
+4. **macOS host build fixes** in the Makefile (`KELF_LD`, host pattern-rule order, `HOSTCC/HOSTAR/HOSTSTRIP/HOSTOBJCOPY` overridable) and ISA-L compiled against the SDK headers (`-nostdinc`) so the embedded userland has no host libc imports such as `__memcpy_chk`.
 
 Build:
 
 ```sh
-# stable (default)
-make -j8 KSTUFF_SKIP_RACE_VERIFY=0
-# turbo
-make -j8 KSTUFF_SKIP_RACE_VERIFY=1
-# optional knobs: ALIAS_RACE_GRACE_MS=10 ALIAS_RACE_COPY_SIZE=0x2000
+source tools/env.sh
+make -j8 KSTUFF_P3_FILE_LOG=1 KSTUFF_SKIP_RACE_VERIFY=0 \
+  HOSTCC="clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld" \
+  KELF_LD="clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -Wl,-z,notext" \
+  HOSTAR=llvm-ar HOSTSTRIP=llvm-strip HOSTOBJCOPY=llvm-objcopy
+# turbo: same command with KSTUFF_SKIP_RACE_VERIFY=1
+# conservative race copy window: add KSTUFF_ALIAS_RACE_COPY_SIZE=0x171140
 ```
 
-Release tag: [`v1.06-accel`](https://github.com/Ace-Fan/kstuff-ng-14.40-accel/releases/tag/v1.06-accel)
+Hardware status: the synced build compiles cleanly and contains no host `__memcpy_chk` import; hardware timings for this exact upstream-synced build are not recorded here yet. The previous pre-sync `v1.06-accel` release (install `8491 ms` stable / `7494 ms` turbo on 14.40) is tagged [`v1.06-accel`](https://github.com/Ace-Fan/kstuff-ng-14.40-accel/releases/tag/v1.06-accel) and remains available for reference.
 
-| Asset | SHA-256 |
-|---|---|
-| `kstuff-ng-14xx-v106-accel-stable.elf` | `3a43fac153ddfa6e8b485c43d727ab47f0c0557e1247866df2e782b25ed1a83d` |
-| `kstuff-ng-14xx-v106-accel-turbo.elf` | `b5580394c0478a27d39ce72984e5ff2f18e2e27a52567b14ee259ee8aaf40d91` |
-| `kstuff-ng-14xx-v106-accel-v1.06.zip` | `see release notes` |
+> [!WARNING]
+> Turbo skips the post-race readback, so a race that did not land (or landed partially) is detected only afterwards via the worker response. That normally fails cleanly (`worker invocation failed` / `worker result invalid` → reboot required), but a dirty A53 page-table entry from a partial write can hang the current session until a power cycle. Page-table writes are RAM state rebuilt on boot, so a reboot always recovers.
 
 ---
 
@@ -99,7 +76,7 @@ kstuff-ng provides kernel and shell patches for **fake packages (FPKGs)** and **
 ## Getting started
 
 1. **Check compatibility.** Confirm your console firmware and loader are suitable for the release you intend to use.
-2. **Download the payload for your firmware** from the [latest release](https://github.com/EchoStretch/kstuff-ng/releases/latest): **`kstuff.elf`** for 13.60 and below, or **`kstuff-14xx.elf`** for 14.xx. Each has a matching `.sha256` file.
+2. **Download the payload** from the [latest release](https://github.com/EchoStretch/kstuff-ng/releases/latest): **`kstuff.elf`** (with its matching `.sha256` file). This unified build covers both 13.60 and below (TF) and 14.xx (no-TF) using runtime firmware selection.
 3. **Load the payload.** Use your existing exploit's compatible ELF-loading workflow to launch the downloaded ELF.
 4. **Wait for FPKG readiness.** Allow patch installation to finish before launching an FPKG. The success notification begins with **`FPKG patch installed successfully`** and can include the successful attempt numbers.
 
@@ -130,50 +107,47 @@ Compare the calculated hash with the first field in the accompanying `kstuff.elf
 
 ## Compatibility
 
-The **v1.06 release declares firmware support from 1.00 to 14.42**, split across two payloads. DevKit and TestKit support was added in v1.02. Compatibility still depends on the exact firmware, console type, and available exploit/loader. Consult the selected release's notes for build-specific changes and reported testing.
+The **unified build declares firmware support from 1.00 to 14.42** in a single `kstuff.elf` payload (previously split into `kstuff.elf` and `kstuff-14xx.elf` in v1.06). DevKit and TestKit support was added in v1.02. Compatibility still depends on the exact firmware, console type, and available exploit/loader. Consult the selected release's notes for build-specific changes and reported testing.
 
 | Scope | Status |
 | :--- | :--- |
-| **Release firmware range** | 1.00 to 14.42, as stated in the release notes. |
+| **Release firmware range** | 1.00 to 14.42. |
 | **Console types** | Retail, DevKit, and TestKit paths are present. |
 | **Retail 1.05, 1.10, 1.11, 1.13** | The current source disables the FPKG/resume manager on these versions because their retail ShellCore hook sites are absent. Core firmware recognition alone does not imply FPKG availability. |
-| **14.xx** | 14.00, 14.10, 14.20, 14.22, 14.23, 14.40 and 14.42. Needs its own payload, `kstuff-14xx.elf`. `kstuff.elf` is for 13.60 and below; neither file works in place of the other. 14.00 and 14.10 have had the most testing. |
+| **14.xx** | 14.00, 14.10, 14.20, 14.22, 14.23, 14.40 and 14.42. Selected automatically at runtime by the single unified `kstuff.elf` payload. 14.00 and 14.10 have had the most testing. |
 
 <details>
-<summary><strong>Developer note: the optional 14.xx build switch</strong></summary>
+<summary><strong>Developer note: 14.xx FPKG tables</strong></summary>
 
-The Makefile exposes `FPKG_FW_14_PLUS`. It enables the FPKG policy/profile tables for the 14.xx versions listed above rather than every 14.xx version, and is on by default. The 14.20 and 14.22 rows use the 14.23 MSGBUF/A53 handler placement and the alias-L2 bootstrap, and the A53 addresses are re-verified against the live dispatch table at install time. The 14.22 kernel addresses are checked against the 14.22 kernel image, but 14.22 has not been hardware-verified. See the [firmware policy](include/fpkg-firmware-policy.h) and [firmware profiles](include/fpkg-firmware-profile.h).
+The 14.xx FPKG policy/profile tables are always compiled in for the 14.xx versions listed above (no separate `FPKG_FW_14_PLUS` switch). The 14.20 and 14.22 rows use the 14.23 MSGBUF/A53 handler placement and the alias-L2 bootstrap, and the A53 addresses are re-verified against the live dispatch table at install time. The 14.22 kernel addresses are checked against the 14.22 kernel image, but 14.22 has not been hardware-verified. See the [firmware policy](include/fpkg-firmware-policy.h) and [firmware profiles](include/fpkg-firmware-profile.h).
 
 </details>
 
-### 14.xx no-TF build
+### 14.xx no-TF runtime path
 
 On 14.xx the hypervisor does not return a kernel-mode `#DB`, so the normal
-debug-register / single-step paths cannot complete. 14.xx uses a no-TF
-KELF/UELF path instead. It is the default, so a plain `make -j"$(nproc)"` builds a payload for 14.xx only:
+debug-register / single-step paths cannot complete. A plain `make -j"$(nproc)"`
+embeds both the TF KELF blob (`src/kelf`) and the no-TF KELF blob
+(`src/kelf_notf`) into one `kstuff.elf` and selects the right path at runtime
+(`FWVER >= 0x1400`):
 
-- `KSTUFF_KELF_NO_TF=1` builds the KELF trap/CR0 path using `savectx`/`resumectx`
-  and ret-terminated gadgets instead of TF single-step.
-- `FPKG_FW_14_PLUS=1` enables the 14.xx FPKG policy/profile tables.
-- `KSTUFF_FPKG_P2=1` enables the no-TF FPKG `verifyImage` path via `SblPfs:sx`
-  lock-owner poisoning and return hijack; it requires `KSTUFF_KELF_NO_TF=1`.
-- `KSTUFF_FSELF_P3=1` enables no-TF FSELF (fake-signed executables) via `auth sm sx`
+- **No-TF KELF/UELF:** uses `savectx`/`resumectx` and ret-terminated gadgets
+  instead of TF single-step.
+- **FPKG P2:** handles the no-TF FPKG `verifyImage` path via `SblPfs:sx`
+  lock-owner poisoning and return hijack.
+- **FSELF P3:** handles no-TF FSELF (fake-signed executables) via `auth sm sx`
   lock-owner poisoning; `KSTUFF_FSELF_P3_NOXO=1` keeps fake-signed modules off the
   execute-only load path.
-- No-TF npdrm: the ShellCore `ioctl` hook emulates the npdrm verify/decrypt
-  commands (`0xC0204E0D`/`0E`/`16`) for debug RIFs at the syscall entry, since
-  the debug-register mailbox hook cannot be armed on 14.xx. It forces the fake
+- **No-TF ASLR disable (14.22-14.42):** hooks `SYS_execve` and uses
+  `"application lock"` poisoning plus return-address hijack to force `0x400000`
+  base for `ET_SCE_DYNEXEC` images without debug registers.
+- **No-TF npdrm:** the ShellCore `ioctl` hook emulates the npdrm verify/decrypt
+  commands (`0xC0204E0D`/`0E`/`16`) for debug RIFs at syscall entry, since the
+  debug-register mailbox hook cannot be armed on 14.xx. It forces the fake
   license's `endTimestamp` to `INT64_MAX` so an expired entitlement no longer
-  shadows it, and falls through to the native ioctl for any other RIF. This is
-  automatic under `KSTUFF_KELF_NO_TF`; no separate flag.
-- `KSTUFF_KLOGK` (on whenever P2 or P3 is) writes `kstuff-k:` event lines into the kernel log.
-
-To build for 13.60 and below, turn no-TF off; the other 14.xx switches follow it:
-
-```sh
-make clean
-make -j"$(nproc)" KSTUFF_KELF_NO_TF=0
-```
+  shadows it, and falls through to the native ioctl for any other RIF.
+- `KSTUFF_KLOGK` (default `1`) writes `kstuff-k:` event lines into the kernel log
+  on 14.xx.
 
 No-TF mode replaces the hardware debug-register hooks with lock-owner poisoning
 and syscall-entry emulation. The crypto `#GP` hooks are still armed, via the
@@ -228,7 +202,7 @@ cd kstuff-ng
 make -j"$(nproc)"
 ```
 
-The output is **`kstuff.elf`** in the repository root, built for 14.xx unless you turn no-TF off as shown above. To reproduce a specific published release, check out its tag (such as `v1.06`) and run `git submodule update --init --recursive` before `make`.
+The output is **`kstuff.elf`** in the repository root, covering both 13.60 and below (TF) and 14.xx (no-TF) at runtime. To reproduce a specific published release, check out its tag (such as `v1.06`) and run `git submodule update --init --recursive` before `make`.
 
 <details>
 <summary><strong>Build options and maintenance</strong></summary>
@@ -237,12 +211,10 @@ The output is **`kstuff.elf`** in the repository root, built for 14.xx unless yo
 | :--- | :--- | :--- |
 | `PS5_PAYLOAD_SDK` | Set to your SDK installation | Selects the PS5 toolchain and target headers/libraries. |
 | `KSTUFF_OBS` | `0` | Set to `1` to compile additional observation counters. |
+| `KSTUFF_KLOGK` | `1` | Enables `kstuff-k:` kernel log output on 14.xx. |
+| `KSTUFF_P3_FILE_LOG` | `0` | Set to `1` to mirror 14.xx P3 diagnostic relay lines to `/data/kstuff_p3.log`. |
 | `KSTUFF_DIAG_SLOW` | `0` | Set to `1` when chasing a load panic: pauses after each load marker so the log gets out. Adds about 7 seconds. |
-| `FPKG_FW_14_PLUS` | `1` | Enables the optional FPKG policy described above. |
-| `KSTUFF_KELF_NO_TF` | `1` | 14.xx no-TF trap path. |
-| `KSTUFF_FPKG_P2` | `1` | No-TF FPKG hooks (needs `KSTUFF_KELF_NO_TF=1`). |
-| `KSTUFF_FSELF_P3` | `1` | No-TF FSELF hooks (needs `KSTUFF_KELF_NO_TF=1`). |
-| `KSTUFF_FSELF_P3_NOXO` | `1` | Keeps fake-signed modules off the execute-only path. |
+| `KSTUFF_FSELF_P3_NOXO` | `1` | Keeps fake-signed modules off the execute-only path on 14.xx. |
 | `FPKG_A53_LD` | SDK `clang -fuse-ld=lld -Wl,--image-base=0` | Linker for the A53 FPKG worker. |
 | `FPKG_RESUME_TIMEOUT_US` | `60000000` | Sets the compiled FPKG resume timeout in microseconds. |
 
