@@ -13,11 +13,10 @@ CFLAGS += -MMD -MP
 # Unified build: embeds both TF (<=13.60) and no-TF (>=14.00) KELF blobs and selects
 # the trap, FPKG, FSELF, and userland paths at runtime based on firmware version.
 FPKG_RESUME_TIMEOUT_US ?= 60000000
-# A53 command-1 copy window for the 14.xx alias race. Upstream #108's safe
-# default is 0x171140; this accel fork defaults to 0x2000, which was validated
-# on 14.40 retail (cold boot, reloads, standby -> wake). Set it back to
-# 0x171140 (or 0xC0000) if you hit S3 wake issues, e.g. on 14.42.
-KSTUFF_ALIAS_RACE_COPY_SIZE ?= 0x2000
+# A53 command-1 copy window for the 14.xx alias race. Keep upstream #108's
+# 0x171140 default; PS5 14.42 testing found 0x80000 breaks S3 wake while an
+# opt-in 0xC0000 survived repeated wake cycles. Lower only with S3 stress.
+KSTUFF_ALIAS_RACE_COPY_SIZE ?= 0x171140
 # Turbo build: skip the post-race merged PTE readback (worker readback and
 # reply checks stay enforced). Default 0 = full verification.
 KSTUFF_SKIP_RACE_VERIFY ?= 0
