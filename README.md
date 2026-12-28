@@ -25,6 +25,44 @@
 
 **[kstuff-ng](https://github.com/EchoStretch/kstuff-ng)** is the next-generation PlayStation 5 kstuff payload, built on **[sleirsgoevy's original kstuff](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb)** in the `bd-jb` branch of `ps4jb-payloads`. See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for published builds and release notes.
 
+> [!NOTE]
+> **Accel fork build (p2k base + upstream v1.06)** — see [p2k accel fork: faster 14.xx FPKG load](#p2k-accel-fork-faster-14xx-fpkg-load) below. This branch (`accel`) is [Pharaoh2k/kstuff-ng-p2k](https://github.com/Pharaoh2k/kstuff-ng-p2k) `main` (`4908ab0`, which already merges upstream v1.06 and later upstream fixes) with only the 14.xx alias-L2 FPKG install path accelerated (about 6.7–7.6 s on 14.40). The unified 13.60/14.xx build, FSELF paths, rest-mode handling and FPKG resume path are unchanged from the p2k base.
+
+## p2k accel fork: faster 14.xx FPKG load
+
+This branch (`accel`) starts from `Pharaoh2k/kstuff-ng-p2k` `main` (`4908ab0`) and applies the same acceleration to the 14.xx alias-L2 FPKG install path that the `v106-accel` branch applies to upstream v1.06. The p2k base already carries upstream v1.06 plus unified TF/no-TF build, FSELF watchpoint/decryption fixes and FPKG resume fixes; the accel commit only touches `src/fpkg/a53_transport.c`, `src/fpkg/fpkg_msgbuf_backend.c`, `src/fpkg/fpkg_manager.c`, `src/main.c` and the `Makefile`.
+
+What changed:
+
+1. **Race spin exits early.** After the coredump event becomes readable, the builder word is kept overwritten for `ALIAS_RACE_GRACE_MS` (default 10 ms) and the race stops instead of spinning the full 8000 ms window. Each race logs `end=grace`, `events=1`.
+2. **`ALIAS_RACE_COPY_SIZE` (default `0x2000`).** Command-1 copies only the region covering the `0x4044` read instead of `0x171140` bytes; on the p2k base this is ~1.0 s per race with `consumed_ms` 8–11 and ~850–1360 builder writes.
+3. **Merged pre-flight read + merged readback.** L1[1], L2[0x1C0/0x1C8/0x1C9] and the GET_BACKTRACE / GET_MMU dispatch window are read in one A53 roundtrip; the 4 races (exec → disp → test → gate) run back to back and are verified by one merged `0x1C478`-byte readback with up to 3 retries. The p2k race reply poll and cacheable gate alias are kept intact.
+4. **Turbo asset** (`KSTUFF_SKIP_RACE_VERIFY=1`, default `0`): skips that merged readback. The worker's own write-readback of the 4 FPKG records, its dispatch-window restore readback and the nonce/marker/status/index/verified/publications reply check are still enforced.
+5. **Timing log** (diagnostic only, built with `KSTUFF_P3_FILE_LOG=1`): P3 relay/writers start at `main()` entry and the install path emits `DIAG ALIAS phase=...`, `DIAG RACE spin_off=...` and `DIAG INSTALL result=... total_ms=...` into `/data/kstuff_p3.log`.
+6. **Host build fixes**: macOS clang/lld (`KELF_LD`, pattern-rule order) and ISA-L crypto compiled against the SDK headers (`-nostdinc`), so the embedded userland has no host libc imports such as `__memcpy_chk`.
+
+Measured on 14.40 retail (p2k accel stable, `KSTUFF_FLAGS` defaults + `KSTUFF_P3_FILE_LOG=1`; autoload 8/8, no freeze, no rollback):
+
+| Phase | cold boot / repeat load | standby → wake |
+|---|---|---|
+| 4 × race (`consumed_ms` 8–11, `event_ms` 1010–1017) | ~4.05 s | ~4.06 s |
+| Merged readback (`test_ok=exec_ok=disp_ok=gate_ok=1`) | ~1.30 s | ~1.30 s |
+| Worker invocation | ~1.06 s | ~1.05 s |
+| **`DIAG INSTALL result=0 total_ms`** | **6745 / 7350 / 7583 ms** | **6662 ms** |
+
+Hardware status:
+
+- **stable**: verified on 14.40 retail — cold boot and reloads (8/8 autoload, install 6745–7583 ms, readback all `*_ok=1`, 0 retries) and standby→wake re-install (6662 ms, all `*_ok=1`). On wake, a one-off system problem notification was observed once before the re-install log; after dismissing it games launched normally. The kstuff chain itself logged no GP/retry/deny.
+- **turbo**: built from the same source with `KSTUFF_SKIP_RACE_VERIFY=1`. Not hardware-tested on the p2k base yet; on the v1.06 accel branch the same turbo configuration passed cold boot and standby→wake.
+
+Build flags used for both assets (prefix `make` with `KSTUFF_SKIP_RACE_VERIFY=0` for stable and `=1` for turbo, plus `KSTUFF_P3_FILE_LOG=1`):
+
+```text
+HOSTCC="clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld" \
+KELF_LD="clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -Wl,-z,notext" \
+HOSTAR=llvm-ar HOSTSTRIP=llvm-strip HOSTOBJCOPY=llvm-objcopy
+```
+
 ## What it does
 
 kstuff-ng provides kernel and shell patches for **fake packages (FPKGs)** and **fake-signed executables (FSELFs)** on the PlayStation 5. It includes package and executable handling, NPDRM license handling, PFS cryptography, and the system integration needed to keep these components working together.
