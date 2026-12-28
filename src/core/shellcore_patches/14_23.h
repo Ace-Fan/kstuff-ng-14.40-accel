@@ -19,6 +19,12 @@ static struct shellcore_patch shellcore_patches_1423_retail[] = {
 
     {0x81F650, "\xc3", 1}, // callback to sceRifManagerRegisterActivationCallback
 
+    // Every RifMgr ioctl result funnels through this mapping tail. The retail
+    // kernel rejects the fake debug-RIF add-on at StoreRif (0x80870003) before
+    // the kernel-side NPDM emulation sees it, leaving the DLC unlicensed and
+    // unmounted. Force success so ShellCore persists the add-on licence.
+    {0xD51220, "\x31\xc0\xc3", 3, "\x89\xf8\x85\xff\x78\x01\xc3", 7},
+
     // SetEndTime(download_ctx, entitlement): when the entitlement carries an
     // end date (+0x7e), it converts that SceRtcDateTime with sceRtcGetTick and
     // returns SCE_RIFMGR_ERROR_EXPIRED (0x80e9000f) if endTick < currentTick.
