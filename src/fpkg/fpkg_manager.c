@@ -20,9 +20,14 @@
 
 #include "utils.h"
 #include "krw_lock.h"
+#include "shared_area.h"
 #include "../../include/fpkg-control.h"
 #include "../../include/fpkg-resume.h"
 #include "../../include/fpkg-firmware-profile.h"
+
+#if KSTUFF_KELF_NO_TF
+extern uint64_t kstuff_shared_area_kernel;
+#endif
 
 #define SYSTEM_STATE_FLAG_NAME  "SceSystemStateMgrInfo"
 #define SYSTEM_STATUS_FLAG_NAME "SceSystemStateMgrStatus"
@@ -125,6 +130,7 @@ struct power_monitor_state {
     int early_resume_failed;
     enum fpkg_patch_reuse patch_reuse;
     int security_flag_restore_pending;
+    int no_retained_mounts;
     unsigned deferred_resume_polls;
     int awake_seen;
     int shutdown_from_state100;
@@ -215,8 +221,10 @@ static void clear_resume_shadow_state(struct power_monitor_state *monitor)
     monitor->early_resume_armed = 0;
 }
 
-/* Native encrypted FPKG mounts use the same callback. Only synthetic FD/FC
- * handle pairs need a shadow; leave the other callback arguments untouched. */
+/* Native retail/encrypted mounts use the same callback. Both synthetic FD/FC
+ * plaintext mounts and native AES-XTS debug PS5 FPKGs (0x13xxxxxx fake handles
+ * using synthetic A53IO indices 0xff/0xfe) retain a key pair and need a shadow;
+ * leave stock encrypted and legacy PS4 mounts untouched. */
 static int plaintext_resume_context(const struct fpkg_firmware_profile *profile,
                                      uint64_t context)
 {
@@ -229,7 +237,46 @@ static int plaintext_resume_context(const struct fpkg_firmware_profile *profile,
         return -1;
     int synthetic_xts = handles[0] == UINT32_MAX - 2U;
     int synthetic_cmac = handles[1] == UINT32_MAX - 3U;
-    return synthetic_xts == synthetic_cmac ? synthetic_xts : -1;
+    if(synthetic_xts || synthetic_cmac)
+        return synthetic_xts == synthetic_cmac ? 1 : -1;
+#if KSTUFF_KELF_NO_TF
+    /* Native AES-XTS debug PS5 FPKGs allocate 0x13<gen:16><idx+1:8> fake
+     * handles paired with synthetic A53IO indices (0xff / 0xfe) and are NOT
+     * flagged in gp_probe.legacy_fake_mask. */
+    int fake_xts = ((handles[0] & 0xff000000U) == 0x13000000U) &&
+                   (((handles[0] >> 8) & 0xffffU) != 0U) &&
+                   ((handles[0] & 0xffU) >= 1U) &&
+                   ((handles[0] & 0xffU) <= SHARED_FAKE_KEY_SLOTS);
+    int fake_cmac = ((handles[1] & 0xff000000U) == 0x13000000U) &&
+                    (((handles[1] >> 8) & 0xffffU) != 0U) &&
+                    ((handles[1] & 0xffU) >= 1U) &&
+                    ((handles[1] & 0xffU) <= SHARED_FAKE_KEY_SLOTS);
+    if(fake_xts && fake_cmac && (handles[0] & 0xffU) != (handles[1] & 0xffU))
+    {
+        uint32_t indices[2] = {0};
+        if(read_early_kernel(context + 0x38, indices, sizeof(indices)))
+            return -1;
+        if(indices[0] == 0xffU && indices[1] == 0xfeU)
+        {
+            uint32_t idx0 = (handles[0] & 0xffU) - 1U;
+            uint32_t idx1 = (handles[1] & 0xffU) - 1U;
+            if(kstuff_shared_area_kernel && idx0 < 63U && idx1 < 63U)
+            {
+                uint64_t legacy_mask = 0;
+                uint64_t mask_addr = kstuff_shared_area_kernel +
+                    __builtin_offsetof(struct shared_area_layout,
+                                       gp_probe.legacy_fake_mask);
+                if(read_early_u64(mask_addr, &legacy_mask))
+                    return -1;
+                uint64_t bits = (UINT64_C(1) << idx0) | (UINT64_C(1) << idx1);
+                if((legacy_mask & bits) == bits)
+                    return 0;
+            }
+            return 1;
+        }
+    }
+#endif
+    return 0;
 }
 
 static int collect_resume_args(const struct fpkg_firmware_profile *profile,
@@ -946,7 +993,7 @@ static unsigned collect_appswap_threads_locked(struct appswap_thread_sample *out
 
 /* Returns 0 when APPSWAP/A53MM are settled (or unavailable / timed out),
  * or 1 if the system left an awake state during the wait. */
-static int wait_for_appswap_a53mm_idle(kernel_event_flag_t event_flag)
+static int wait_for_appswap_a53mm_idle(struct power_monitor_state *monitor)
 {
     enum {
         APPSWAP_TRACK_MAX = 32U,
@@ -960,10 +1007,12 @@ static int wait_for_appswap_a53mm_idle(kernel_event_flag_t event_flag)
         /* 14.40/14.42: do not release forceResumeAllApps while APPSWAP/A53MM
          * restore may still be running. A premature release was followed by
          * A53 ZCN errors and a wedged storage stack on 14.42. Keep a longer
-         * quiet window and a minimum hold (100 ms poll tick). */
+         * quiet window and a minimum hold (100 ms poll tick), while capping
+         * max wait at 30 s so APPSWAP wait + A53 reinstall fit inside the
+         * 60 s ShellCore gate timeout. */
         APPSWAP_SLOW_QUIET_POLLS = 50U,
         APPSWAP_SLOW_MIN_HOLD_POLLS = 150U,
-        APPSWAP_SLOW_MAX_WAIT_POLLS = 500U,
+        APPSWAP_SLOW_MAX_WAIT_POLLS = 300U,
     };
     const uint32_t fw = kernel_get_fw_version() >> 16;
     const int slow_wake = fw == 0x1440U || fw == 0x1442U;
@@ -990,10 +1039,7 @@ static int wait_for_appswap_a53mm_idle(kernel_event_flag_t event_flag)
 
     while(total_polls < max_wait_polls)
     {
-        uint64_t pattern = 0;
-        if(sceKernelPollEventFlag(event_flag, EVENT_FLAG_ALL_BITS,
-                                  EVENT_FLAG_WAITMODE_OR, &pattern) < 0 ||
-           !system_state_allows_fpkg(system_state(pattern)))
+        if(!system_snapshot_allows_fpkg(monitor))
             return 1;
 
         usleep(POWER_POLL_INTERVAL_US);
@@ -1060,7 +1106,7 @@ static int fpkg_manager_resume(struct power_monitor_state *monitor)
     if(!reuse && monitor->resume_requested == FPKG_RESUME_REQUEST &&
        (kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
     {
-        if(wait_for_appswap_a53mm_idle(monitor->event_flag))
+        if(wait_for_appswap_a53mm_idle(monitor))
             return 1;
     }
     int result = restore_fpkg_ready(monitor, reuse);
@@ -1263,10 +1309,11 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
                                    ~(FPKG_POWER_REQUESTS | FPKG_RESUME_IDLE)))
         {
             (void)sceKernelSetEventFlag(g_resume_gate,
-                FPKG_RESUME_ACK | FPKG_RESUME_FAILED);
+                FPKG_RESUME_ACK | FPKG_RESUME_FAILED | FPKG_RESUME_IDLE);
             return;
         }
         monitor->resume_requested = (int)request;
+        monitor->no_retained_mounts = 0;
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
         if(state == ~0U)
             klog_printf("kstuff-ng: fpkg-resume: [!] denying resume request; system state unavailable\n");
@@ -1281,10 +1328,11 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
                                ~(FPKG_POWER_REQUESTS | FPKG_RESUME_IDLE)))
     {
         (void)sceKernelSetEventFlag(g_resume_gate,
-            FPKG_RESUME_ACK | FPKG_RESUME_FAILED);
+            FPKG_RESUME_ACK | FPKG_RESUME_FAILED | FPKG_RESUME_IDLE);
         return;
     }
     monitor->resume_requested = (int)request;
+    monitor->no_retained_mounts = 0;
     if(request == FPKG_SUSPEND_PREPARE)
     {
         if(monitor->security_flag_restore_pending)
@@ -1344,6 +1392,7 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
         complete_resume_gate_request(monitor, 0);
         return;
     }
+    monitor->no_retained_mounts = !count && request == FPKG_RESUME_REQUEST;
     if(!count)
     {
         /* The mount owns the callback entries. Once its key-pair lifetime
@@ -1543,14 +1592,22 @@ static void *power_monitor_main(void *arg)
                     monitor->gate_closed = 0;
                     complete_resume_gate_request(monitor, 1);
                 }
-                else if(result < 0)
+                else if(result > 0)
+                {
+                    /* Suspend or shutdown interrupted wait/reinstall; fail
+                     * closed and release the pending ShellCore gate cleanly. */
+                    power_monitor_fail_closed(monitor, 1);
+                    complete_resume_gate_request(monitor, 0);
+                }
+                else
                 {
                     /* An unconfirmed A53 mutation or publication must not be
                      * retried. The gate remains closed until a later
                      * sleep/resume cycle. */
                     monitor->validation_required = 0;
                     monitor->gate_closed = 1;
-                    complete_resume_gate_request(monitor, 0);
+                    /* Without an FPKG mount, non-FPKG apps can still resume safely. */
+                    complete_resume_gate_request(monitor, monitor->no_retained_mounts);
                 }
             }
         }
