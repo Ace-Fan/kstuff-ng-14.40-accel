@@ -371,6 +371,12 @@ static int find_mp4_device(void) {
     return -1;
 }
 
+enum {
+    MP4_STATE_OFF = 0x4ec,
+    MP4_TASK_PENDING_OFF = 0x6e8,
+    MP4_TASK_CONTEXT_OFF = 0x6f8,
+};
+
 static int initialize_mailbox(void) {
     struct timespec mb_t0 = {0, 0}, mb_t1 = {0, 0};
     (void)clock_gettime(CLOCK_MONOTONIC, &mb_t0);
@@ -411,6 +417,16 @@ static int initialize_mailbox(void) {
         goto out;
     }
     started = 1;
+    {
+        /* On known 14.xx MP4 layouts, setting state bit 0x10 asks the
+         * coredump task to notify us immediately instead of sleeping 1 s. */
+        uint64_t task_ctx = 0;
+        uint32_t cur_state = 0;
+        if (kread64_checked(g_mp4sc + MP4_TASK_CONTEXT_OFF, &task_ctx) == 0 &&
+            task_ctx == g_mp4sc &&
+            kread32_checked(g_mp4sc + MP4_STATE_OFF, &cur_state) == 0)
+            (void)kwrite32(g_mp4sc + MP4_STATE_OFF, cur_state | 0x10U);
+    }
 
     struct timespec timeout = {10, 0};
     int events = kevent_retry_eintr(kq, NULL, 0, &event, 1, &timeout);
@@ -2074,12 +2090,6 @@ int a53_transport_alias_dma_write_1423(uint32_t offset, const void *src,
         return -1;
     return kernel_copyin(src, buffer + offset, size) == 0 ? 0 : -1;
 }
-
-enum {
-    MP4_STATE_OFF = 0x4ec,
-    MP4_TASK_PENDING_OFF = 0x6e8,
-    MP4_TASK_CONTEXT_OFF = 0x6f8,
-};
 
 /* The kernel's coredump task lives in the MP4 softc. With state bit 0x10 clear
  * it sleeps 1 s before notifying us; with it set it returns at once. */

@@ -190,6 +190,17 @@ class BootPerfTests(unittest.TestCase):
         self.assertLess(patch_db, shellui)
         self.assertLess(patch_db, run_mon)
 
+    def test_mailbox_fast_notify_and_1440_wake_hold_invariants(self) -> None:
+        transport = (REPO_ROOT / "src/fpkg/a53_transport.c").read_text(encoding="utf-8")
+        self.assertIn("task_ctx == g_mp4sc", transport)
+        self.assertIn("(void)kwrite32(g_mp4sc + MP4_STATE_OFF, cur_state | 0x10U);", transport)
+        self.assertEqual(transport.count("MP4_STATE_OFF = 0x4ec"), 1)
+
+        mgr = (REPO_ROOT / "src/fpkg/fpkg_manager.c").read_text(encoding="utf-8")
+        self.assertIn("APPSWAP_SLOW_QUIET_POLLS = 50U", mgr)
+        self.assertIn("APPSWAP_SLOW_MIN_HOLD_POLLS = 150U", mgr)
+        self.assertIn("const unsigned min_hold_polls = (fw == 0x1442U) ? APPSWAP_SLOW_MIN_HOLD_POLLS : 0U;", mgr)
+
 
 if __name__ == "__main__":
     unittest.main()
