@@ -373,6 +373,7 @@ static int find_mp4_device(void) {
 
 enum {
     MP4_STATE_OFF = 0x4ec,
+    MP4_FLAGS_OFF = 0x4f4,
     MP4_TASK_PENDING_OFF = 0x6e8,
     MP4_TASK_CONTEXT_OFF = 0x6f8,
 };
@@ -433,12 +434,12 @@ static int initialize_mailbox(void) {
 
     if (fast_poll) {
         struct timespec p0 = {0, 0}, now = {0, 0};
-        (void)clock_gettime(CLOCK_MONOTONIC, &p0);
+        const int have_clock = clock_gettime(CLOCK_MONOTONIC, &p0) == 0;
         int ready = 0;
         for (int polls = 0;; ++polls) {
             uint32_t st = 0, fl = 0;
             if (kread32_checked(g_mp4sc + MP4_STATE_OFF, &st) == 0 &&
-                kread32_checked(g_mp4sc + 0x4f4U, &fl) == 0) {
+                kread32_checked(g_mp4sc + MP4_FLAGS_OFF, &fl) == 0) {
                 uint32_t ph = (st & 0xffffU) & ~0x10U;
                 if ((fl & 0xffffU) == 0x212U &&
                     (ph == 3U || ph == 7U || ph == 0xfU)) {
@@ -446,9 +447,11 @@ static int initialize_mailbox(void) {
                     break;
                 }
             }
-            (void)clock_gettime(CLOCK_MONOTONIC, &now);
-            int64_t ms = (int64_t)(now.tv_sec - p0.tv_sec) * 1000LL
-                       + (int64_t)(now.tv_nsec - p0.tv_nsec) / 1000000LL;
+            int64_t ms = polls;
+            if (have_clock && clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+                ms = (int64_t)(now.tv_sec - p0.tv_sec) * 1000LL
+                   + (int64_t)(now.tv_nsec - p0.tv_nsec) / 1000000LL;
+            }
             if (ms >= 10000LL || polls >= 10000)
                 break;
             usleep(ms < 25LL ? 200U : 1000U);
@@ -2068,11 +2071,15 @@ enum {
     ALIAS_1423_PAYLOAD_OFF = 0x4068U,
 };
 
-static uint64_t alias_1423_now_ms(void) {
+static uint64_t alias_1423_now_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
         return 0;
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t alias_1423_now_ms(void) {
+    return alias_1423_now_ns() / 1000000ULL;
 }
 
 static int alias_1423_mdsr_state(struct msgbuf_mdsr_state *state) {
@@ -2139,30 +2146,32 @@ static int coredump_task_layout_known(void) {
  * coredump, so require the queue to stay empty for a true monotonic window. */
 static int wait_coredump_task_idle(void) {
     enum { IDLE_MS = FPKG_COREDUMP_IDLE_MS, MAX_MS = 2000 };
-    const uint64_t start_ms = alias_1423_now_ms();
-    const int have_clock = start_ms != 0;
-    uint64_t idle_since_ms = 0;
+    const uint64_t idle_ns = (uint64_t)IDLE_MS * 1000000ULL;
+    const uint64_t max_ns = (uint64_t)MAX_MS * 1000000ULL;
+    const uint64_t start_ns = alias_1423_now_ns();
+    const int have_clock = start_ns != 0;
+    uint64_t idle_since_ns = 0;
     int idle_active = 0;
     int idle_ticks = 0;
     for (int polls = 0; polls < MAX_MS; ++polls) {
         uint32_t pending = 0;
         if (kread32_checked(g_mp4sc + MP4_TASK_PENDING_OFF, &pending) != 0)
             return -1;
-        const uint64_t now_ms = have_clock ? alias_1423_now_ms() : 0;
+        const uint64_t now_ns = have_clock ? alias_1423_now_ns() : 0;
         if (pending & 0xffffU) {
             idle_active = 0;
             idle_ticks = 0;
         } else if (have_clock) {
             if (!idle_active) {
                 idle_active = 1;
-                idle_since_ms = now_ms;
-            } else if (now_ms - idle_since_ms >= IDLE_MS) {
+                idle_since_ns = now_ns;
+            } else if (now_ns >= idle_since_ns && now_ns - idle_since_ns >= idle_ns) {
                 return 0;
             }
         } else if (++idle_ticks >= IDLE_MS) {
             return 0;
         }
-        if (have_clock && now_ms - start_ms >= MAX_MS)
+        if (have_clock && now_ns >= start_ns && now_ns - start_ns >= max_ns)
             return -1;
         usleep(1000);
     }
@@ -2329,7 +2338,9 @@ static int a53_transport_alias_send_1423(
             /* Keep overwriting the builder word until the reply header shows
              * that the A53 has consumed it. An early kqueue notification
              * does not prove that. */
+            enum { FALLBACK_MAX_WRITES = 2000000U };
             const uint64_t begin = alias_1423_now_ms();
+            const int have_clock = begin != 0;
             const uint64_t end = begin + spin_ms;
             uint64_t consumed_ms = 0;
             uint32_t writes = 0;
@@ -2348,12 +2359,13 @@ static int a53_transport_alias_send_1423(
                     reply_hdr[2] > ALIAS_1423_EMPTY_REPLY_SIZE) {
                     consumed = 1;
                     reply_complete = 1;
-                    consumed_ms = alias_1423_now_ms() - begin;
+                    consumed_ms = have_clock ? alias_1423_now_ms() - begin : 0;
                     break;
                 }
-            } while (alias_1423_now_ms() < end);
+            } while (have_clock ? (alias_1423_now_ms() < end)
+                                : (writes < FALLBACK_MAX_WRITES));
             if (!consumed)
-                consumed_ms = alias_1423_now_ms() - begin;
+                consumed_ms = have_clock ? alias_1423_now_ms() - begin : 0;
             klog_printf("kstuff-ng: fpkg: alias-1423 race: builder word consumed=%d after %lu ms and %u writes, limit %u ms\n",
                         consumed, (unsigned long)consumed_ms, writes, spin_ms);
         }

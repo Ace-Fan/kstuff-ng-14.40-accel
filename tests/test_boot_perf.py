@@ -163,7 +163,9 @@ class BootPerfTests(unittest.TestCase):
         transport = (REPO_ROOT / "src/fpkg/a53_transport.c").read_text(encoding="utf-8")
         backend = (REPO_ROOT / "src/fpkg/fpkg_msgbuf_backend.c").read_text(encoding="utf-8")
         self.assertIn("#define FPKG_COREDUMP_IDLE_MS 25U", transport)
-        self.assertIn("now_ms - idle_since_ms >= IDLE_MS", transport)
+        self.assertIn("alias_1423_now_ns()", transport)
+        self.assertIn("now_ns >= idle_since_ns && now_ns - idle_since_ns >= idle_ns", transport)
+        self.assertIn("FALLBACK_MAX_WRITES = 2000000U", transport)
         self.assertIn("FAST_POLL_MS = 25", transport)
         self.assertIn("usleep(elapsed_ms < FAST_POLL_MS ? 200U : 1000U);", transport)
         self.assertIn("if (have_reply) {", transport)
@@ -192,9 +194,12 @@ class BootPerfTests(unittest.TestCase):
 
     def test_mailbox_fast_notify_and_1440_wake_hold_invariants(self) -> None:
         transport = (REPO_ROOT / "src/fpkg/a53_transport.c").read_text(encoding="utf-8")
+        self.assertIn("MP4_FLAGS_OFF = 0x4f4", transport)
+        self.assertIn("const int have_clock = clock_gettime(CLOCK_MONOTONIC, &p0) == 0;", transport)
         self.assertIn("task_ctx == g_mp4sc", transport)
         self.assertIn("kwrite32(g_mp4sc + MP4_STATE_OFF, cur_state | 0x10U) == 0", transport)
         self.assertIn("if (fast_poll) {", transport)
+        self.assertIn("g_mp4sc + MP4_FLAGS_OFF", transport)
         self.assertIn("(fl & 0xffffU) == 0x212U", transport)
         self.assertEqual(transport.count("MP4_STATE_OFF = 0x4ec"), 1)
 
