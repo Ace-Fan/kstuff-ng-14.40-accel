@@ -193,7 +193,9 @@ class BootPerfTests(unittest.TestCase):
     def test_mailbox_fast_notify_and_1440_wake_hold_invariants(self) -> None:
         transport = (REPO_ROOT / "src/fpkg/a53_transport.c").read_text(encoding="utf-8")
         self.assertIn("task_ctx == g_mp4sc", transport)
-        self.assertIn("(void)kwrite32(g_mp4sc + MP4_STATE_OFF, cur_state | 0x10U);", transport)
+        self.assertIn("kwrite32(g_mp4sc + MP4_STATE_OFF, cur_state | 0x10U) == 0", transport)
+        self.assertIn("if (fast_poll) {", transport)
+        self.assertIn("(fl & 0xffffU) == 0x212U", transport)
         self.assertEqual(transport.count("MP4_STATE_OFF = 0x4ec"), 1)
 
         mgr = (REPO_ROOT / "src/fpkg/fpkg_manager.c").read_text(encoding="utf-8")
