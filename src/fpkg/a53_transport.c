@@ -176,6 +176,18 @@ static uint64_t g_transport_opens;
 static uint64_t g_elapsed_ticks;
 static int g_lane0_publication_uncertain;
 static int g_critical_notification_sent;
+static char g_last_alias_error[192] = "none";
+
+const char *a53_transport_last_alias_error(void) {
+    return g_last_alias_error[0] ? g_last_alias_error : "none";
+}
+
+static void set_alias_error(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    (void)vsnprintf(g_last_alias_error, sizeof(g_last_alias_error), fmt, args);
+    va_end(args);
+}
 static int direct_lane_layout_supported(void);
 
 void fpkg_critical_notifications_reset(void) {
@@ -371,7 +383,16 @@ static int find_mp4_device(void) {
     return -1;
 }
 
+enum {
+    MP4_STATE_OFF = 0x4ec,
+    MP4_FLAGS_OFF = 0x4f4,
+    MP4_TASK_PENDING_OFF = 0x6e8,
+    MP4_TASK_CONTEXT_OFF = 0x6f8,
+};
+
 static int initialize_mailbox(void) {
+    struct timespec mb_t0 = {0, 0}, mb_t1 = {0, 0};
+    (void)clock_gettime(CLOCK_MONOTONIC, &mb_t0);
     const char *path = "/dev/mp4/dump";
     uint64_t original_auth = swap_auth(SYSCORE_AUTH_ID);
     int result = -1;
@@ -559,6 +580,14 @@ out:
     if (fd >= 0)
         close(fd);
     swap_auth(original_auth);
+    (void)clock_gettime(CLOCK_MONOTONIC, &mb_t1);
+    {
+        const int64_t mb_ns = (int64_t)(mb_t1.tv_sec - mb_t0.tv_sec) * 1000000000LL
+                            + (int64_t)(mb_t1.tv_nsec - mb_t0.tv_nsec);
+        const uint64_t mb_ms = mb_ns > 0 ? (uint64_t)(mb_ns / 1000000LL) : 0;
+        klog_printf("kstuff-ng: DIAG MAILBOX done result=%d ms=%lu\n",
+                    result, (unsigned long)mb_ms);
+    }
     return result;
 }
 
@@ -2011,11 +2040,15 @@ enum {
     ALIAS_1423_PAYLOAD_OFF = 0x4068U,
 };
 
-static uint64_t alias_1423_now_ms(void) {
+static uint64_t alias_1423_now_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
         return 0;
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t alias_1423_now_ms(void) {
+    return alias_1423_now_ns() / 1000000ULL;
 }
 
 static int alias_1423_mdsr_state(struct msgbuf_mdsr_state *state) {
@@ -2065,12 +2098,6 @@ int a53_transport_alias_dma_write_1423(uint32_t offset, const void *src,
     return kernel_copyin(src, buffer + offset, size) == 0 ? 0 : -1;
 }
 
-enum {
-    MP4_STATE_OFF = 0x4ec,
-    MP4_TASK_PENDING_OFF = 0x6e8,
-    MP4_TASK_CONTEXT_OFF = 0x6f8,
-};
-
 /* The kernel's coredump task lives in the MP4 softc. With state bit 0x10 clear
  * it sleeps 1 s before notifying us; with it set it returns at once. */
 static int coredump_task_layout_known(void) {
@@ -2080,17 +2107,41 @@ static int coredump_task_layout_known(void) {
            context == g_mp4sc;
 }
 
+#ifndef FPKG_COREDUMP_IDLE_MS
+#define FPKG_COREDUMP_IDLE_MS 100U
+#endif
+
 /* FINISH zeroes the state, and a task still queued then would start a new
- * coredump, so require the queue to stay empty first. */
+ * coredump, so require the queue to stay empty for a true monotonic window. */
 static int wait_coredump_task_idle(void) {
-    enum { IDLE_MS = 100, MAX_MS = 2000 };
-    for (int idle = 0, total = 0; total < MAX_MS; ++total) {
+    enum { IDLE_MS = FPKG_COREDUMP_IDLE_MS, MAX_MS = 2000 };
+    const uint64_t idle_ns = (uint64_t)IDLE_MS * 1000000ULL;
+    const uint64_t max_ns = (uint64_t)MAX_MS * 1000000ULL;
+    const uint64_t start_ns = alias_1423_now_ns();
+    const int have_clock = start_ns != 0;
+    uint64_t idle_since_ns = 0;
+    int idle_active = 0;
+    int idle_ticks = 0;
+    for (int polls = 0; polls < MAX_MS; ++polls) {
         uint32_t pending = 0;
         if (kread32_checked(g_mp4sc + MP4_TASK_PENDING_OFF, &pending) != 0)
             return -1;
-        idle = (pending & 0xffffU) ? 0 : idle + 1;
-        if (idle == IDLE_MS)
+        const uint64_t now_ns = have_clock ? alias_1423_now_ns() : 0;
+        if (pending & 0xffffU) {
+            idle_active = 0;
+            idle_ticks = 0;
+        } else if (have_clock) {
+            if (!idle_active) {
+                idle_active = 1;
+                idle_since_ns = now_ns;
+            } else if (now_ns >= idle_since_ns && now_ns - idle_since_ns >= idle_ns) {
+                return 0;
+            }
+        } else if (++idle_ticks >= IDLE_MS) {
             return 0;
+        }
+        if (have_clock && now_ns >= start_ns && now_ns - start_ns >= max_ns)
+            return -1;
         usleep(1000);
     }
     return -1;
@@ -2108,34 +2159,72 @@ _Static_assert(0x58U + sizeof(struct fpkg_bootstrap_deci_result) ==
 /* Wait until A53 finishes writing either a GET_MSGBUF reply of at least
  * min_text bytes (worker_nonce == 0) or a completed worker reply carrying
  * worker_nonce and a result marker. One copyout reads the full 0x68-byte
- * reply envelope coherently on each poll. */
+ * reply envelope coherently on each poll. Uses monotonic deadlines. */
 static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
-                                 uint64_t worker_nonce) {
+                                 uint64_t worker_nonce,
+                                 struct fpkg_bootstrap_worker_result *worker_out) {
     enum { MAX_MS = 15000, INVALID_WORKER_IDLE_MS = 500 };
+    const uint64_t start_ms = alias_1423_now_ms();
+    const int have_clock = start_ms != 0;
+    uint64_t bad_idle_since_ms = 0;
+    int bad_idle_active = 0;
     int bad_worker_idle = 0;
-    for (int elapsed = 0; elapsed < MAX_MS; ++elapsed) {
+    uint32_t last_magic = 0, last_psz = 0, last_marker = 0, last_counters = 0;
+    uint64_t last_nonce = 0;
+    uint32_t last_pending = 0xffffffffU;
+    for (int polls = 0;; ++polls) {
         uint8_t hdr[ALIAS_1423_EMPTY_REPLY_SIZE];
         uint32_t magic = 0, packet_size = 0, text_size = 0;
-        if (kernel_copyout(reply, hdr, sizeof(hdr)) != 0)
+        if (kernel_copyout(reply, hdr, sizeof(hdr)) != 0) {
+            set_alias_error("reply copyout failed");
             return -1;
+        }
         memcpy(&magic, hdr, sizeof(magic));
         memcpy(&packet_size, hdr + 8, sizeof(packet_size));
         memcpy(&text_size, hdr + 0x60, sizeof(text_size));
+        last_magic = magic;
+        last_psz = packet_size;
+        const uint64_t now_ms = have_clock ? alias_1423_now_ms() : 0;
+        const uint64_t elapsed_ms = have_clock ? (now_ms - start_ms) : (uint64_t)polls;
         if (magic == DECI5S_MAGIC) {
             if (worker_nonce) {
                 struct fpkg_bootstrap_deci_result deci;
                 struct fpkg_bootstrap_worker_result decoded;
                 memcpy(&deci, hdr + 0x58, sizeof(deci));
+                last_nonce = deci.nonce;
+                last_marker = deci.marker;
+                last_counters = deci.counters;
                 if (fpkg_bootstrap_decode_deci_result(
-                        &deci, worker_nonce, &decoded) == 0)
+                        &deci, worker_nonce, &decoded) == 0) {
+                    if (worker_out)
+                        *worker_out = decoded;
                     return 0;
+                }
                 uint32_t pending = 0;
                 if (kread32_checked(g_mp4sc + MP4_TASK_PENDING_OFF,
                                     &pending) == 0 &&
-                    (pending & 0xffffU) == 0) {
-                    if (++bad_worker_idle >= INVALID_WORKER_IDLE_MS)
+                    (last_pending = pending, (pending & 0xffffU) == 0)) {
+                    if (have_clock) {
+                        if (!bad_idle_active) {
+                            bad_idle_active = 1;
+                            bad_idle_since_ms = now_ms;
+                        } else if (now_ms - bad_idle_since_ms >= INVALID_WORKER_IDLE_MS) {
+                            set_alias_error(
+                                "worker bad reply m=0x%x psz=0x%x mk=0x%x c=0x%x p=0x%x n=%d ms=%lu",
+                                last_magic, last_psz, last_marker, last_counters,
+                                last_pending, last_nonce == worker_nonce,
+                                (unsigned long)elapsed_ms);
+                            return -1;
+                        }
+                    } else if (++bad_worker_idle >= INVALID_WORKER_IDLE_MS) {
+                        set_alias_error(
+                            "worker bad reply m=0x%x psz=0x%x mk=0x%x c=0x%x p=0x%x n=%d",
+                            last_magic, last_psz, last_marker, last_counters,
+                            last_pending, last_nonce == worker_nonce);
                         return -1;
+                    }
                 } else {
+                    bad_idle_active = 0;
                     bad_worker_idle = 0;
                 }
             } else if (text_size >= min_text &&
@@ -2144,30 +2233,43 @@ static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
                 return 0;
             }
         }
-        usleep(1000);
+        if (elapsed_ms >= MAX_MS) {
+            (void)kread32_checked(g_mp4sc + MP4_TASK_PENDING_OFF, &last_pending);
+            set_alias_error(
+                "%s timeout m=0x%x psz=0x%x p=0x%x ms=%lu",
+                worker_nonce ? "worker" : "read",
+                last_magic, last_psz, last_pending,
+                (unsigned long)elapsed_ms);
+            return -1;
+        }
+        usleep(1000U);
     }
-    return -1;
 }
 
 /* polled_text / worker_nonce: poll the DMA reply buffer and settle the kernel
  * coredump task when coredump_task_layout_known() holds; otherwise fall back
  * to the kernel kevent notification. */
-static int a53_transport_alias_send_1423(const void *request,
-                                         uint32_t request_size,
-                                         uint32_t spin_off, uint32_t spin_val,
-                                         uint32_t spin_ms,
-                                         uint32_t polled_text,
-                                         uint64_t worker_nonce) {
+static int a53_transport_alias_send_1423(
+        const void *request, uint32_t request_size,
+        uint32_t spin_off, uint32_t spin_val, uint32_t spin_ms,
+        uint32_t polled_text, uint64_t worker_nonce,
+        struct fpkg_bootstrap_worker_result *worker_out,
+        int *have_worker_out) {
     uint64_t started = sceKernelReadTsc();
     uint64_t buffer = 0, iommu = 0, raw_size = 0, original_auth;
     uint32_t sequence = 0, command = 0;
     int fd = -1, kq = -1, result = -1;
+    if (have_worker_out)
+        *have_worker_out = 0;
+    set_alias_error("none");
     if (!g_initialized || !request ||
         request_size < sizeof(struct deci5s_cmd_hdr) ||
         request_size > 0x1000U ||
         (polled_text && worker_nonce) ||
-        (spin_ms && spin_off > 0x200000U - sizeof(uint32_t)))
+        (spin_ms && spin_off > 0x200000U - sizeof(uint32_t))) {
+        set_alias_error("alias_send invalid args");
         return -1;
+    }
     a53_transport_shutdown();
     original_auth = swap_auth(SYSCORE_AUTH_ID);
     if (open_transport_pair(&fd, &kq) != 0)
@@ -2210,13 +2312,19 @@ static int a53_transport_alias_send_1423(const void *request,
         goto out;
     if (polled_text || worker_nonce) {
         if (alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF,
-                                  polled_text, worker_nonce) != 0) {
-            klog_printf("kstuff-ng: fpkg: [!] alias-1423 polled %s reply missing\n",
-                        worker_nonce ? "worker" : "read");
+                                  polled_text, worker_nonce, worker_out) != 0) {
+            if (strcmp(g_last_alias_error, "none") == 0)
+                set_alias_error("%s", worker_nonce ? "polled worker reply missing"
+                                                   : "polled read reply missing");
+            klog_printf("kstuff-ng: fpkg: [!] alias-1423 %s\n",
+                        g_last_alias_error);
             goto out;
         }
+        if (worker_nonce && worker_out && have_worker_out)
+            *have_worker_out = 1;
         if (wait_coredump_task_idle() != 0) {
-            klog_printf("kstuff-ng: fpkg: [!] coredump task did not go idle\n");
+            set_alias_error("coredump task did not go idle");
+            klog_printf("kstuff-ng: fpkg: [!] %s\n", g_last_alias_error);
             goto out;
         }
         result = 0;
@@ -2231,7 +2339,9 @@ static int a53_transport_alias_send_1423(const void *request,
             /* Keep overwriting the builder word until the reply header shows
              * that the A53 has consumed it. An early kqueue notification
              * does not prove that. */
+            enum { FALLBACK_MAX_WRITES = 2000000U };
             const uint64_t begin = alias_1423_now_ms();
+            const int have_clock = begin != 0;
             const uint64_t end = begin + spin_ms;
             uint64_t consumed_ms = 0;
             uint32_t writes = 0;
@@ -2250,12 +2360,13 @@ static int a53_transport_alias_send_1423(const void *request,
                     reply_hdr[2] > ALIAS_1423_EMPTY_REPLY_SIZE) {
                     consumed = 1;
                     reply_complete = 1;
-                    consumed_ms = alias_1423_now_ms() - begin;
+                    consumed_ms = have_clock ? alias_1423_now_ms() - begin : 0;
                     break;
                 }
-            } while (alias_1423_now_ms() < end);
+            } while (have_clock ? (alias_1423_now_ms() < end)
+                                : (writes < FALLBACK_MAX_WRITES));
             if (!consumed)
-                consumed_ms = alias_1423_now_ms() - begin;
+                consumed_ms = have_clock ? alias_1423_now_ms() - begin : 0;
             klog_printf("kstuff-ng: fpkg: alias-1423 race: builder word consumed=%d after %lu ms and %u writes, limit %u ms\n",
                         consumed, (unsigned long)consumed_ms, writes, spin_ms);
         }
@@ -2266,12 +2377,16 @@ static int a53_transport_alias_send_1423(const void *request,
         if (use_polled) {
             if (!reply_complete &&
                 alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF,
-                                      1U, 0) != 0) {
-                klog_printf("kstuff-ng: fpkg: [!] alias-1423 polled race reply missing\n");
+                                      1U, 0, NULL) != 0) {
+                if (strcmp(g_last_alias_error, "none") == 0)
+                    set_alias_error("polled race reply missing");
+                klog_printf("kstuff-ng: fpkg: [!] alias-1423 %s\n",
+                            g_last_alias_error);
                 goto out;
             }
             if (wait_coredump_task_idle() != 0) {
-                klog_printf("kstuff-ng: fpkg: [!] raced coredump task did not go idle\n");
+                set_alias_error("raced coredump task did not go idle");
+                klog_printf("kstuff-ng: fpkg: [!] %s\n", g_last_alias_error);
                 goto out;
             }
             result = 0;
@@ -2283,6 +2398,8 @@ static int a53_transport_alias_send_1423(const void *request,
         }
         if (events == 1 && (event.flags & EV_ERROR) == 0)
             result = 0;
+        else
+            set_alias_error("race kevent failed/timeout");
     }
 out:
     if (fd >= 0) {
@@ -2338,7 +2455,7 @@ int a53_transport_alias_read_1423(uint64_t address, uint64_t landing,
         packet.command.common.total_size = sizeof(packet.command);
         packet.command.common.type = SDBGP_GET_MSGBUF;
         if (a53_transport_alias_send_1423(&packet, sizeof(packet), 0, 0, 0,
-                                          (uint32_t)delta, 0) != 0 ||
+                                          (uint32_t)delta, 0, NULL, NULL) != 0 ||
             a53_transport_alias_dma_read_1423(ALIAS_1423_RESP_OFF, prefix,
                                              sizeof(prefix)) != 0)
             goto restore;
@@ -2364,7 +2481,14 @@ restore:
     return result;
 }
 
-int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
+int a53_transport_alias_race_1423_ex(uint64_t target_va, uint32_t command_no,
+                                     uint64_t copy_len) {
+    enum {
+        ALIAS_1423_RACE_COPY_MIN = 0x8000ULL,
+        ALIAS_1423_RACE_COPY_FULL = 0x171140ULL,
+    };
+    const uint64_t race_started = alias_1423_now_ms();
+    const uint64_t last = copy_len ? copy_len : ALIAS_1423_RACE_COPY_FULL;
     struct msgbuf_mdsr_state state;
     uint8_t request[0x80];
     struct deci5s_cmd_hdr *header = (struct deci5s_cmd_hdr *)request;
@@ -2376,16 +2500,16 @@ int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
     uint64_t obs_offset, obs_size, obs_last;
     int result = -1;
     if (!g_initialized || target_va < 0x78004040ULL ||
-        target_va - 0x78004040ULL > 0xffffffffULL)
+        target_va - 0x78004040ULL > 0xffffffffULL ||
+        last < ALIAS_1423_RACE_COPY_MIN || last > ALIAS_1423_RACE_COPY_FULL)
         return -1;
     if (alias_1423_mdsr_state(&state) != 0)
         return -1;
-    /* Command 1 must give the host time to start spinning on 0x4044 before
-     * the command-2 response builder reads that word. Copy the loaded A53
-     * image (0x171140 bytes, landing in the safe gap at 0x88271140 instead
-     * of the old 0x8000-byte copy, which lost the race under load. */
+    /* Command 1 gives the host time to start spinning on 0x4044 before
+     * command 2's response builder reads it. Callers start at 0x20000
+     * (~162 ms / ~22k writes on 14.40) and escalate up to the full loaded
+     * A53 image (0x171140, ~1864 ms) on retry if a race misses under load. */
     const uint64_t offset = (0x88100000ULL - state.ds_va);
-    const uint64_t last = 0x171140ULL;
     scratch_offset = (A53_DMA_BASE_PA + 0x14000ULL) - state.ds_va;
     if (kernel_copyin(&scratch_offset, state.fields, 8) != 0 ||
         kernel_copyin(&ring_size, state.fields + 8, 8) != 0 ||
@@ -2405,11 +2529,11 @@ int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
     cmd2->common.total_size = sizeof(*cmd2);
     cmd2->common.type = SDBGP_GET_BACKTRACE;
     cmd2->common.command_no = command_no;
-    klog_printf("kstuff-ng: DIAG RACE start target=0x%lx cmd=0x%x\n",
-                target_va, command_no);
+    klog_printf("kstuff-ng: DIAG RACE start target=0x%lx cmd=0x%x copy=0x%lx\n",
+                target_va, command_no, (unsigned long)last);
     result = a53_transport_alias_send_1423(
         request, sizeof(request), 0x4044U,
-        (uint32_t)(target_va - 0x78004040ULL), 8000U, 0, 0);
+        (uint32_t)(target_va - 0x78004040ULL), 8000U, 0, 0, NULL, NULL);
 restore:
     if (msgbuf_mdsr_restore(&state) != 0) {
         klog_printf("kstuff-ng: fpkg: [!] alias-1423 race MDSR restore failed; reboot required\n");
@@ -2417,7 +2541,14 @@ restore:
                              "MDSR state could not be restored; reboot required");
         return -1;
     }
+    klog_printf("kstuff-ng: DIAG RACE done target=0x%lx cmd=0x%x copy=0x%lx result=%d ms=%lu\n",
+                target_va, command_no, (unsigned long)last, result,
+                (unsigned long)(alias_1423_now_ms() - race_started));
     return result;
+}
+
+int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
+    return a53_transport_alias_race_1423_ex(target_va, command_no, 0);
 }
 
 int a53_transport_alias_invoke_worker_1423(
@@ -2450,9 +2581,17 @@ int a53_transport_alias_invoke_worker_1423(
     memcpy(plan + 12, &count32, sizeof(count32));
     memcpy(plan + 0x10U, records, count * sizeof(struct fpkg_bootstrap_record));
     memcpy(plan + RESTORE_OFF, snapshot, snapshot_size);
+    int have_reply = 0;
+    const uint64_t worker_started = alias_1423_now_ms();
     if (a53_transport_alias_send_1423(request, REQ_SIZE, 0, 0, 0, 0,
-                                      nonce) != 0)
+                                      nonce, out, &have_reply) != 0)
         goto out;
+    if (have_reply) {
+        result = 0;
+        klog_printf("kstuff-ng: DIAG WORKER done result=0 polled=1 ms=%lu\n",
+                    (unsigned long)(alias_1423_now_ms() - worker_started));
+        goto out;
+    }
     {
         uint8_t response[ALIAS_1423_EMPTY_REPLY_SIZE];
         struct fpkg_bootstrap_deci_result deci;
@@ -2468,6 +2607,8 @@ int a53_transport_alias_invoke_worker_1423(
         }
         memcpy(&deci, response + RESULT_OFF, sizeof(deci));
         result = fpkg_bootstrap_decode_deci_result(&deci, nonce, out);
+        klog_printf("kstuff-ng: DIAG WORKER done result=%d polled=0 ms=%lu\n",
+                    result, (unsigned long)(alias_1423_now_ms() - worker_started));
     }
 out:
     free(request);

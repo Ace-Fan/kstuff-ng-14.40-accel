@@ -1020,7 +1020,7 @@ static int wait_for_appswap_a53mm_idle(struct power_monitor_state *monitor)
                                              : APPSWAP_IDLE_POLLS_INITIAL;
     const unsigned after_active_polls = slow_wake ? APPSWAP_SLOW_QUIET_POLLS
                                                   : APPSWAP_IDLE_POLLS_AFTER_ACTIVE;
-    const unsigned min_hold_polls = slow_wake ? APPSWAP_SLOW_MIN_HOLD_POLLS : 0U;
+    const unsigned min_hold_polls = (fw == 0x1442U) ? APPSWAP_SLOW_MIN_HOLD_POLLS : 0U;
     const unsigned max_wait_polls = slow_wake ? APPSWAP_SLOW_MAX_WAIT_POLLS
                                               : APPSWAP_MAX_WAIT_POLLS;
     struct appswap_thread_sample threads[APPSWAP_TRACK_MAX];

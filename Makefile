@@ -138,6 +138,8 @@ kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_ALIAS_OBJ) Makefile $(FW_PATCH_SCRIPT
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 CORE_CFLAGS := $(CFLAGS) -O0 -fno-stack-protector -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
+src/core/shellcore_scan.o: src/core/shellcore_scan.c src/core/shellcore_scan.h $(BUILD_CONFIG)
+	$(CC) $(CPPFLAGS) $(filter-out -O0,$(CORE_CFLAGS)) -O2 -c -o $@ $<
 src/core/%.o: src/core/%.c $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CORE_CFLAGS) -Wno-unused-function -Wno-unused-variable -Wno-parentheses -Wno-format -Wno-string-plus-int -c -o $@ $<
 src/structs.inc: src/structs-ps5.inc

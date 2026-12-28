@@ -319,18 +319,22 @@ class FirmwareTablesTests(unittest.TestCase):
 
     def test_rif_scanners_and_alias_1423_hardening_invariants(self) -> None:
         core_main = (REPO_ROOT / "src/core/core_main.c").read_text(encoding="utf-8")
-        for fn in ("scan_and_patch_rif_expiry", "scan_and_patch_rif_ioctl_result"):
-            idx = core_main.index(f"static int {fn}(")
-            body = core_main[idx : core_main.index("\nstatic int ", idx + 1)]
-            self.assertIn("TAIL_KEEP =", body)
-            self.assertIn("phys_copyout(buf + tail, shellcore_base + off, primary, dmap, cr3)", body)
-            self.assertIn("tail = 0;", body)
-            self.assertIn("<= total; i++)", body)
-            self.assertNotIn("primary + OVERLAP", body)
+        scan_h = (REPO_ROOT / "src/core/shellcore_scan.h").read_text(encoding="utf-8")
+        scan_c = (REPO_ROOT / "src/core/shellcore_scan.c").read_text(encoding="utf-8")
+        self.assertIn("SHELLCORE_SCAN_CHUNK = 4 * 1024", scan_h)
+        self.assertIn("SHELLCORE_SCAN_TAIL_KEEP =", scan_h)
+        idx = core_main.index("static int scan_and_patch_shellcore_text(")
+        body = core_main[idx : core_main.index("\nstatic int ", idx + 1)]
+        self.assertIn("SHELLCORE_SCAN_TAIL_KEEP", body)
+        self.assertIn("phys_copyout_cached(buf + tail, shellcore_base + off, primary,", body)
+        self.assertIn("tail = 0;", body)
+        self.assertIn("shellcore_scan_window(buf, tail, total, base_off, &st);", body)
+        self.assertNotIn("primary + OVERLAP", body)
         self.assertIn('DIAG RIF ioctl result bypass skipped: %d matches', core_main)
-        rif_idx = core_main.index("static int scan_and_patch_rif_ioctl_result(")
-        rif_body = core_main[rif_idx : core_main.index("\nstatic int ", rif_idx + 1)]
-        self.assertNotIn("if(matches > 1)", rif_body)
+        self.assertIn("st.rif_ioctl_matches != 1", body)
+        self.assertNotIn("matches > 1", scan_c)
+        self.assertIn("window_start_for(tail, SHELLCORE_SCAN_RIF_EXPIRY_HDR_LEN)", scan_c)
+        self.assertIn("window_start_for(tail, SHELLCORE_SCAN_RIF_IOCTL_SIG_LEN)", scan_c)
 
         transport = (REPO_ROOT / "src/fpkg/a53_transport.c").read_text(encoding="utf-8")
         self.assertIn("const uint8_t no_reply[ALIAS_1423_EMPTY_REPLY_SIZE] = {0};", transport)
