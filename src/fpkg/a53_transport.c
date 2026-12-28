@@ -157,7 +157,6 @@ static int parse_read_response(const uint8_t *raw, size_t raw_size,
 extern uint64_t sceKernelReadTsc(void);
 
 static int g_initialized;
-static enum fpkg_target_type g_target = FPKG_TARGET_RETAIL;
 static uint64_t g_mp4sc;
 static uint64_t g_zcn_bar2;
 static uint64_t g_state_addr;
@@ -1433,7 +1432,6 @@ int a53_transport_initialize(const struct a53_transport_options *options) {
     g_persistent = options->persistent;
     g_batch = options->batch;
     g_mixed_io = options->mixed_io;
-    g_target = options->target;
     g_mp4sc = 0;
     if (find_mp4_device() != 0)
         return -1;
