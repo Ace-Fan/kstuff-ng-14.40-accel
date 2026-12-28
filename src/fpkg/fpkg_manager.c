@@ -52,11 +52,13 @@ enum {
 };
 
 /* Power request bits in SceSystemStateMgrStatus. The status flag can report a
- * turn-off, reboot or standby request before the state value changes. */
+ * turn-off, reboot or standby request before the state value changes.
+ * Bit 0x200000 (ShellUI shutdown in progress) is set for both Rest Mode and
+ * full power-off while state is still WORKING (1000) and bit 0x400 is clear,
+ * so it must not be treated as a full shutdown signal on its own. */
 #define SYSTEM_STATUS_TURN_OFF_REQUEST 0x100ULL
 #define SYSTEM_STATUS_REBOOT_REQUEST 0x200ULL
 #define SYSTEM_STATUS_ENTER_STANDBY_REQUEST 0x400ULL
-#define SYSTEM_STATUS_SHELLUI_SHUTDOWN_IN_PROGRESS 0x200000ULL
 
 typedef intptr_t kernel_event_flag_t;
 
@@ -81,15 +83,6 @@ __asm__(".text\n"
 
 static pthread_mutex_t g_fpkg_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_patch_installed;
-/* Set once the static kernel FPKG patch has been successfully installed and
- * is believed to still be resident in kernel RAM. Unlike g_patch_installed
- * (which is cleared on every suspend to close the readiness gate), this
- * survives a suspend/resume cycle: rest mode is suspend-to-RAM, so the
- * patched kernel pages persist. It is cleared only when the patch is known
- * to be gone or uncertain (reboot required). Used to reuse the resident
- * patch on a no-mount resume instead of re-driving the A53 page-table race,
- * which deadlocks in-kernel on the first wake per boot. */
-static int g_patch_resident;
 static int g_fpkg_reboot_required;
 static pthread_t g_power_monitor_thread;
 static int g_power_monitor_started;
@@ -660,11 +653,8 @@ static int run_install_locked(void)
     if(result != FPKG_PATCH_SUCCESS && fpkg_has_critical_notification())
         result = FPKG_PATCH_REBOOT_REQUIRED;
     g_patch_installed = result == 0;
-    if(result == 0)
-        g_patch_resident = 1;
     if(result == FPKG_PATCH_REBOOT_REQUIRED)
     {
-        g_patch_resident = 0;
         g_fpkg_reboot_required = 1;
         if(!fpkg_has_critical_notification())
             fpkg_notify_critical("[!] CRITICAL FPKG install error: A53 state may be modified; reboot is required before another attempt");
@@ -692,19 +682,16 @@ static int system_status_requests_standby(uint64_t status)
                       SYSTEM_STATUS_REBOOT_REQUEST)) == 0;
 }
 
-/* Full power-off and reboot both end the session. Rest mode is requested with
- * ENTER_STANDBY_REQUEST; ShellUI reports shutdown in progress for both rest
- * and power-off, so that bit alone is not enough while a standby request or
- * the MAIN_ON_STANDBY state identifies rest. */
+/* Full power-off and reboot both end the session. Only trigger on explicit
+ * SHUTDOWN_ON_GOING (100) or TURN_OFF/REBOOT request bits (0x100/0x200);
+ * ShellUI also sets 0x200000 when entering Rest Mode while state is still
+ * WORKING (1000) and ENTER_STANDBY_REQUEST (0x400) is not set. */
 static int system_status_requests_full_shutdown(unsigned state, uint64_t status)
 {
     if(state == SYSTEM_STATE_SHUTDOWN_ON_GOING)
         return 1;
-    if(status & (SYSTEM_STATUS_TURN_OFF_REQUEST | SYSTEM_STATUS_REBOOT_REQUEST))
-        return 1;
-    return (status & SYSTEM_STATUS_SHELLUI_SHUTDOWN_IN_PROGRESS) != 0 &&
-           state != SYSTEM_STATE_MAIN_ON_STANDBY &&
-           !system_status_requests_standby(status);
+    return (status & (SYSTEM_STATUS_TURN_OFF_REQUEST |
+                      SYSTEM_STATUS_REBOOT_REQUEST)) != 0;
 }
 
 static int open_named_state_flag(const char *name,
@@ -1058,32 +1045,19 @@ static int wait_for_appswap_a53mm_idle(kernel_event_flag_t event_flag)
 
 static int fpkg_manager_resume(struct power_monitor_state *monitor)
 {
-    /* The A53 page-table race (a53_transport_alias_race_1423) deadlocks
-     * in-kernel the first time it is re-driven after a wake from rest (seen
-     * on 14.42/14.40: the third race, the R-X exec alias, launches and never
-     * returns, hanging the console). A clean rejected PREPARE already lets us
-     * reuse the resident patch; the static kernel patch survives
-     * suspend-to-RAM, so reusing it instead of re-driving the race is
-     * correct whether or not a mount was retained: by the time we get here
-     * with a retained mount, restore_resume_contexts() has already used
-     * kernel_copyin/kernel_copyout to move its shadow callback contexts back
-     * in, which only works if the resident patch's kernel R/W dispatcher is
-     * already alive, i.e. survived the sleep. Per-mount worker state is
-     * rebuilt afterwards by resume_original_fpkg_workers(), which also only
-     * needs that same dispatcher, not a freshly re-driven race. If the patch
-     * were in fact gone, FPKG support is simply off until the next cold
-     * boot, which is strictly better than an unrecoverable wake hang. */
-    int reuse = !monitor->early_resume_failed &&
-                (monitor->patch_reuse == FPKG_PATCH_REUSE_REJECTED ||
-                 (g_patch_resident && !g_fpkg_reboot_required));
-    int reuse_rejected = monitor->patch_reuse == FPKG_PATCH_REUSE_REJECTED;
+    /* Only a cleanly rejected SUSPEND_PREPARE (where S3 never happened) may
+     * reuse the existing A53 FPKG patch. Real S3 Rest Mode resets the A53
+     * co-processor back to stock firmware, so skipping reinstall leaves stock
+     * A53 active and triggers ec:0x2c / a53error=0x5 / EIO storms on the first
+     * FPKG read after wake (observed on both 14.23 #43 and 14.42 #56).
+     * Wait for APPSWAP/A53MM to settle first, then reinstall the A53 patch. */
+    int reuse = monitor->patch_reuse == FPKG_PATCH_REUSE_REJECTED &&
+                !monitor->early_resume_failed && !monitor->resume_mount_count;
     monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
     klog_printf("kstuff-ng: fpkg-resume: %s\n",
-                reuse ? (reuse_rejected
-                         ? "preparation rejected; reusing verified FPKG patch"
-                         : "reusing resident FPKG patch")
+                reuse ? "preparation rejected; reusing verified FPKG patch"
                       : "manager: validation begin");
-    if(monitor->resume_requested == FPKG_RESUME_REQUEST &&
+    if(!reuse && monitor->resume_requested == FPKG_RESUME_REQUEST &&
        (kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
     {
         if(wait_for_appswap_a53mm_idle(monitor->event_flag))
