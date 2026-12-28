@@ -1591,7 +1591,8 @@ static int scan_and_patch_rif_expiry(
     uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked)
 {
     enum {
-        CHUNK = 64 * 1024,
+        // copyout() rides the pipe buffer; keep each read below its capacity.
+        CHUNK = 4 * 1024,
         OVERLAP = 64,
         WINDOW_MAX = 0x800,
         JB_OFFSET = 5,
@@ -1695,7 +1696,8 @@ static int scan_and_patch_rif_ioctl_result(
     int pid, uint64_t shellcore_base, uint64_t text_end,
     uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked)
 {
-    enum { CHUNK = 64 * 1024, OVERLAP = 32, SIG_LEN = 9 };
+    // copyout() rides the pipe buffer; 4 KiB chunks stay well below its size.
+    enum { CHUNK = 4 * 1024, OVERLAP = 32, SIG_LEN = 9 };
     static const unsigned char sig[SIG_LEN] = {
         0x89, 0xF8, 0x85, 0xFF, 0x78, 0x01, 0xC3, 0x8D, 0x88
     };
