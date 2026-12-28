@@ -89,7 +89,8 @@ static int widen_vmem_range(uint64_t proc, uint64_t addr, uint64_t len, int prot
     if(kpeek64_checked(vmspace + 0x1d0, &root) || !root)
         return -1;
     uint64_t cur = root;
-    for(int depth = 0; cur && depth < 256; depth++)
+    int found = 0;
+    for(int depth = 0; cur && depth < 4096; depth++)
     {
         uint64_t start = 0, end = 0;
         if(copy_u64_from_kernel(&start, cur + 0x20)
@@ -106,21 +107,32 @@ static int widen_vmem_range(uint64_t proc, uint64_t addr, uint64_t len, int prot
                 return -1;
         }
         else
+        {
+            found = 1;
             break;
+        }
     }
-    if(!cur)
+    if(!found)
         return -1;
     uint64_t limit = addr + len;
     if(limit < addr)
         limit = ~0ull;
     const uint16_t want = (uint16_t)((prot & 7) | 1);
+    uint64_t prev_start = 0;
+    int walked = 0;
     for(int count = 0; cur && count < 8192; count++)
     {
-        uint64_t start = 0;
-        if(copy_u64_from_kernel(&start, cur + 0x20))
+        uint64_t start = 0, end = 0;
+        if(copy_u64_from_kernel(&start, cur + 0x20)
+        || copy_u64_from_kernel(&end, cur + 0x28))
             return -1;
-        if(start >= limit)
+        // Lock-free walk of a live vm_map: stop if a concurrent rotation or
+        // unmap hands us an invalid, out-of-range, or non-monotonic node.
+        if(start >= limit || start >= end || end <= addr
+        || (walked && start <= prev_start))
             break;
+        prev_start = start;
+        walked = 1;
         uint16_t max_prot = 0;
         if(copy_u16_from_kernel(&max_prot, cur + 0x66))
             return -1;

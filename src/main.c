@@ -445,7 +445,7 @@ int main(void)
     // state, busy, bad, rate, lines/256 last printed: drops are the counters to read when kstuff-k: #n numbers skip.
     uint64_t klogk_seen[5] = {0};
 #endif
-#if KSTUFF_KLOGK
+#if KSTUFF_KLOGK && (KSTUFF_P3_FILE_LOG || KSTUFF_DIAG_RETAIL_PROBE)
     /* Mirror UELF "kstuff-k:" lines from the PRIVLOG ring into klog once the
      * A53 install is complete (no more installer kernel_copyin contention). */
     int klogk_mirror = 0;
@@ -711,8 +711,8 @@ int main(void)
 #endif
         }
         // getppid is hooked, so this enters UELF, which re-poisons "auth sm sx" after a handover.
-#if KSTUFF_KLOGK
-        if(!klogk_mirror && p3_full_pass && kstuff_shared_area_kernel)
+#if KSTUFF_KLOGK && (KSTUFF_P3_FILE_LOG || KSTUFF_DIAG_RETAIL_PROBE)
+        if(!fpkg_manager_shutting_down() && !klogk_mirror && p3_full_pass && kstuff_shared_area_kernel)
         {
             uint64_t ready = 0;
             if(!status_copyout(kstuff_shared_area_kernel + __builtin_offsetof(struct shared_area_layout, fpkg_a53_patch_ready),
@@ -734,7 +734,7 @@ int main(void)
                 }
             }
         }
-        if(klogk_mirror)
+        if(klogk_mirror && !fpkg_manager_shutting_down())
         {
             uint64_t total = 0;
             if(!status_copyout(klogk_kdata + KLOGK_PL_TOTAL, &total, sizeof(total)))
@@ -802,8 +802,8 @@ int main(void)
         P3_STAGE(P3_ST_GETPPID);
         (void)getppid();
         P3_STAGE(P3_ST_SLEEP);
-#if KSTUFF_KLOGK
-        if(klogk_mirror)
+#if KSTUFF_KLOGK && (KSTUFF_P3_FILE_LOG || KSTUFF_DIAG_RETAIL_PROBE)
+        if(klogk_mirror && !fpkg_manager_shutting_down())
             p3_last_event_ms = p3_ms;
 #endif
         usleep(p3_ms - p3_last_event_ms < P3_FAST_MS ? P3_FAST_POLL_US : P3_POLL_US);
