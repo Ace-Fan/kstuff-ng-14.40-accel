@@ -32,12 +32,13 @@
 
 ## Accel fork: faster 14.xx FPKG load
 
-This branch (`v106-accel`) is upstream **EchoStretch/kstuff-ng `main`** (synced to `60a5937`, which includes the 14.xx FPKG perf series: stock alias window reuse, polled race/worker replies, merged exec+dispatch PTE readback, dropped redundant test race, trimmed readback windows, configurable race copy size) plus a small accel layer:
+This branch (`v106-accel`) is upstream **EchoStretch/kstuff-ng `main`** (synced to `60a5937`, which includes the 14.xx FPKG perf series: stock alias window reuse, polled race/worker replies, merged exec+dispatch PTE readback, dropped redundant test race, trimmed readback windows, configurable race copy size) plus a small accel layer. Where upstream already has an equivalent or newer optimization, upstream's version is used; the accel layer only keeps:
 
-1. **`KSTUFF_ALIAS_RACE_COPY_SIZE` default `0x2000`** (upstream default `0x171140`). Validated on 14.40 retail; override back to `0x171140` (or `0xC0000`) if you hit S3 wake issues, e.g. on 14.42.
-2. **Turbo build** (`KSTUFF_SKIP_RACE_VERIFY=1`, default `0`): skips the post-race merged PTE readback and gate readback. The worker's own record readback, dispatch-window restore readback and the nonce/marker/status/index/verified/publications reply checks stay enforced.
-3. **Timing log** (diagnostic only): P3 file/klog writers start at `main()` entry (`KSTUFF_P3_FILE_LOG=1` for the file side) and the install path emits `DIAG ALIAS phase=...`, `DIAG RACE spin_off=... copy=... consumed=... consumed_ms=...` and `DIAG INSTALL result=... total_ms=...` into `/data/kstuff_p3.log`.
-4. **macOS host build fixes** in the Makefile (`KELF_LD`, host pattern-rule order, `HOSTCC/HOSTAR/HOSTSTRIP/HOSTOBJCOPY` overridable) and ISA-L compiled against the SDK headers (`-nostdinc`) so the embedded userland has no host libc imports such as `__memcpy_chk`.
+1. **Turbo build** (`KSTUFF_SKIP_RACE_VERIFY=1`, default `0`): skips the post-race merged PTE readback and gate readback. The worker's own record readback, dispatch-window restore readback and the nonce/marker/status/index/verified/publications reply checks stay enforced.
+2. **Timing log** (diagnostic only): P3 file/klog writers start at `main()` entry (`KSTUFF_P3_FILE_LOG=1` for the file side) and the install path emits `DIAG ALIAS phase=...`, `DIAG RACE spin_off=... copy=... consumed=... consumed_ms=...` and `DIAG INSTALL result=... total_ms=...` into `/data/kstuff_p3.log`.
+3. **macOS host build fixes** in the Makefile (`KELF_LD`, host pattern-rule order, `HOSTCC/HOSTAR/HOSTSTRIP/HOSTOBJCOPY` overridable) and ISA-L compiled against the SDK headers (`-nostdinc`) so the embedded userland has no host libc imports such as `__memcpy_chk`.
+
+`KSTUFF_ALIAS_RACE_COPY_SIZE` keeps upstream's `0x171140` default (from `0712647`). An optional smaller `0x2000` window was validated on 14.40 retail; lower the value only with firmware-specific S3 stress and override on the make command line if wanted.
 
 Build:
 
@@ -48,7 +49,8 @@ make -j8 KSTUFF_P3_FILE_LOG=1 KSTUFF_SKIP_RACE_VERIFY=0 \
   KELF_LD="clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -Wl,-z,notext" \
   HOSTAR=llvm-ar HOSTSTRIP=llvm-strip HOSTOBJCOPY=llvm-objcopy
 # turbo: same command with KSTUFF_SKIP_RACE_VERIFY=1
-# conservative race copy window: add KSTUFF_ALIAS_RACE_COPY_SIZE=0x171140
+# optional smaller race copy window (14.40-tested; lower only with S3 stress):
+# add KSTUFF_ALIAS_RACE_COPY_SIZE=0x2000
 ```
 
 Hardware status: the synced build compiles cleanly and contains no host `__memcpy_chk` import; hardware timings for this exact upstream-synced build are not recorded here yet. The previous pre-sync `v1.06-accel` release (install `8491 ms` stable / `7494 ms` turbo on 14.40) is tagged [`v1.06-accel`](https://github.com/Ace-Fan/kstuff-ng-14.40-accel/releases/tag/v1.06-accel) and remains available for reference.
