@@ -297,6 +297,26 @@ class FirmwareTablesTests(unittest.TestCase):
         blob_size = int(re.search(r"#define\s+ALIAS_1423_BLOB_SIZE\s+0x([0-9a-fA-F]+)U", backend).group(1), 16)
         self.assertEqual(blob_size, worker_bytes)
 
+    def test_p2_cleanup_poison_and_scope_layout_invariants(self) -> None:
+        shared = (REPO_ROOT / "src/uelf/shared_area.h").read_text(encoding="utf-8")
+        poison = int(re.search(r"#define\s+KSTUFF_CLEANUP_MTX_POISON\s+0x([0-9a-fA-F]+)ull", shared).group(1), 16)
+        shift = int(re.search(r"#define\s+KSTUFF_CLEANUP_MTX_POISON_SLOT_SHIFT\s+(\d+)", shared).group(1))
+        scopes = int(re.search(r"SHARED_FPKG_SCOPE_SLOTS\s*=\s*(\d+)", shared).group(1))
+        slot_mask = 0x7 << shift
+        self.assertEqual(poison & 0x7, 0)
+        self.assertEqual(poison & slot_mask, 0)
+        self.assertEqual(slot_mask & 0x7, 0)
+        self.assertLessEqual(scopes, 8)
+        self.assertIn("SHARED_FPKG_SCOPE_SLOTS * 7 * sizeof(uint64_t)", shared)
+
+        uelf_main = (REPO_ROOT / "src/uelf/main.c").read_text(encoding="utf-8")
+        self.assertIn("(regs[i] & ~KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK) == KSTUFF_CLEANUP_MTX_POISON", uelf_main)
+
+        fpkg_c = (REPO_ROOT / "src/uelf/fpkg.c").read_text(encoding="utf-8")
+        self.assertIn("while((old & ~0x7ull) == poison)", fpkg_c)
+        self.assertIn("fpkg_p2_rearm_cleanup();", fpkg_c)
+        self.assertIn("fpkg_p2_arm_cleanup_ctx(scope, ctx, td, 1);", fpkg_c)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,8 +26,13 @@ _RE_RESIDENT_PROBE = re.compile(
 _RE_PROBE_FW = re.compile(r"fpkg-resume:\s+resident probe enter fw=([0-9a-fA-F]+)")
 _RE_PROBE_RET = re.compile(r"fpkg-resume:\s+resident probe return=0x([0-9a-fA-F]+)")
 _RE_P3_START = re.compile(
-    r"DIAG P3 relay start \(deny=(\d+)\s+noxo=(\d+)\s+writer=(\d+)\s+klog=(\d+)\)"
+    r"DIAG P3 relay start \(deny=(\d+)\s+noxo=(\d+)(?:\s+file=(\d+))?\s+writer=(-?\d+)\s+klog=(-?\d+)\)"
 )
+_RE_P3_ALIVE = re.compile(
+    r"DIAG P3 alive .*?klog_drop=(\d+)\s+file_out=(\d+)\s+file_drop=(\d+)"
+)
+_RE_P3_FSYNC_SLOW = re.compile(r"DIAG P3 fsync slow ms=(\d+)\s+bytes=(\d+)")
+_RE_P3_LOCK = re.compile(r"DIAG P3 lock .*?heals=(\d+)\s+rearms=(\d+)")
 _RE_P3_FSELF = re.compile(
     r"DIAG P3 fself hdr=(\d+)\s+auth=(\d+)\s+seg=(\d+)\s+blk=(\d+)\s+mblk=(\d+)\s+"
     r"tries=(\d+)\s+deny=(\d+)\s+native=(\d+)\s+alias=(\d+)\s+fin=(\d+)\s+live=(\d+)\s+"
@@ -55,6 +60,29 @@ _RE_REGISTER_KEY_ERR = re.compile(r"registerMountKey\(\d+\)\s+ret\s+(-?\d+)")
 _RE_CLEAR_KEY_ERR = re.compile(r"sceSblPfsClearKey\(\d+\)\s+ret\s+(-?\d+)")
 _RE_SIGSEGV_FAULT = re.compile(r"#\s*fault address:\s*([0-9a-fA-F]+)")
 _RE_SIGSEGV_RIP_OFF = re.compile(r"#\s*rip offset:\s*(.+)$")
+_RE_R0GDB_SETUP_FAIL = re.compile(
+    r"r0gdb_setup:\s+(bind_to_some_cpu failed|find_current_tss_cpu failed|gadget_stack alloc failed|duplicate gadget_stack)\s*(.*)$"
+)
+_RE_R0GDB_RESTORE_AFFINITY_FAIL = re.compile(
+    r"r0gdb_restore_affinity failed\s*(.*)$"
+)
+_RE_CRYPTO_URGENT_FAIL = re.compile(
+    r"kstuff-k:.*?crypto\s+((?:unreadable message=|rejected fake handle|fpu enter failed|xts failed|hmac failed|mixed fake and native|resume push failed).*)$"
+)
+_RE_P3_BLOCK_REFUSED = re.compile(r"kstuff-k:.*?(P3 block refused\s+.*)$")
+_RE_P3_CTX_ALIAS = re.compile(r"kstuff-k:.*?(P3 loadable ctx alias\s+.*)$")
+_RE_PPFSCLEANUP_WMESG = re.compile(r"wmesg=ppfscleanup")
+_RE_CLEANUP_ERR40 = re.compile(r"cleanup_a53io_pkg_keys\(\).*error=-40")
+_RE_CLEANUP_EMULATED = re.compile(
+    r"(?:DIAG P2 cleanup .*?emulated=([1-9]\d*)|P2 cleanup emulated|umount finished 0\b)"
+)
+_RE_ASLR_SUMMARY = re.compile(
+    r"DIAG ASLR armed=(\d+)\s+pending=(\d+)\s+arm=(\d+)\s+disarm=(\d+)\s+"
+    r"gp=(\d+)\s+hijacks=(\d+)\s+applied=(\d+)"
+)
+_RE_POST_WAKE_EIO = re.compile(
+    r"(\[IOD\].*?ec:\s*0x2c|a53error=0x5|ppfs_wait_a53io_result\(\).*?error=5|\[PlayGoCore\]\[ReportCorruptPackageError\])"
+)
 
 
 @dataclass
@@ -80,6 +108,12 @@ class SessionReport:
     p3_verify_xo_values: list[str] = field(default_factory=list)
     p3_watch_stuck: int = 0
     p3_watch_strands: int = 0
+    p3_klog_drop_max: int = 0
+    p3_file_drop_max: int = 0
+    p3_fsync_slow_max_ms: int = 0
+    p3_lock_heals: int = 0
+    p3_lock_rearms: int = 0
+    aslr_notf_last: dict[str, int] | None = None
     findings: list[dict[str, str]] = field(default_factory=list)
     last_lines: list[str] = field(default_factory=list)
 
@@ -145,6 +179,12 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
     cycle_is_resume = False
     saw_eicv = False
     saw_watchdog_underflow = False
+    saw_shutdown_ongoing = False
+    saw_wake_security_restore = False
+    saw_post_wake_eio: str | None = None
+    saw_cleanup_err40 = False
+    saw_cleanup_emulated_after_err40 = False
+    saw_wmesg_ppfscleanup = False
     segv_fault: str | None = None
     segv_rip: str | None = None
 
@@ -163,12 +203,24 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
             report.resident_probe_return = f"0x{m.group(1).lower()}"
 
         if m := _RE_P3_START.search(line):
-            report.p3_config = {
+            cfg = {
                 "deny": int(m.group(1)),
                 "noxo": int(m.group(2)),
-                "writer": int(m.group(3)),
-                "klog": int(m.group(4)),
+                "writer": int(m.group(4)),
+                "klog": int(m.group(5)),
             }
+            if m.group(3) is not None:
+                cfg["file"] = int(m.group(3))
+            report.p3_config = cfg
+
+        if m := _RE_P3_ALIVE.search(line):
+            report.p3_klog_drop_max = max(report.p3_klog_drop_max, int(m.group(1)))
+            report.p3_file_drop_max = max(report.p3_file_drop_max, int(m.group(3)))
+        if m := _RE_P3_FSYNC_SLOW.search(line):
+            report.p3_fsync_slow_max_ms = max(report.p3_fsync_slow_max_ms, int(m.group(1)))
+        if m := _RE_P3_LOCK.search(line):
+            report.p3_lock_heals = max(report.p3_lock_heals, int(m.group(1)))
+            report.p3_lock_rearms = max(report.p3_lock_rearms, int(m.group(2)))
 
         if "DIAG RACE " in line or "DIAG ALIASREAD " in line:
             report.has_fastrace_diag = True
@@ -217,7 +269,34 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
                 report.install_succeeded = True
                 in_install_cycle = False
 
-        # Rest-mode transitions
+        # Rest-mode & lifecycle transitions
+        if "lifecycle: SHUTDOWN_ON_GOING" in line:
+            saw_shutdown_ongoing = True
+            saw_wake_security_restore = False
+        elif "lifecycle: left SHUTDOWN_ON_GOING; monitor resumed" in line:
+            if saw_shutdown_ongoing:
+                _add_finding(
+                    report,
+                    "false_shutdown_on_rest_mode",
+                    "Issues #43 / #56 / fixed in PR #61",
+                    "SHUTDOWN_ON_GOING triggered and then cleared on resume (PR #54 0x200000 false positive)",
+                )
+            saw_shutdown_ongoing = False
+        if "fpkg-resume: security_flags bit 0x04 cleared for suspend" in line:
+            saw_wake_security_restore = False
+        elif "fpkg-resume: security_flags bit 0x04 restored" in line:
+            saw_wake_security_restore = True
+        if saw_wake_security_restore and "fpkg-resume: reusing resident FPKG patch" in line:
+            _add_finding(
+                report,
+                "s3_reused_resident_patch",
+                "Issues #43 / #56 / fixed in PR #61",
+                "fpkg_manager_resume() logged 'reusing resident FPKG patch' after S3 wake, skipping A53 FPKG reinstall",
+            )
+        if saw_wake_security_restore and saw_post_wake_eio is None:
+            if m := _RE_POST_WAKE_EIO.search(line):
+                saw_post_wake_eio = m.group(1).strip()
+
         if "fpkg-resume:" in line and not _RE_PROBE_FW.search(line) and "resident probe return=" not in line and "gate prepared;" not in line:
             if any(
                 tok in line
@@ -228,11 +307,22 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
                     "request=0x",
                     "validation",
                     "app swap",
-                    "reuse resident patch",
+                    "reusing resident FPKG patch",
                 )
             ):
                 if len(report.resume_events) < 25:
                     report.resume_events.append(line)
+
+        if m := _RE_ASLR_SUMMARY.search(line):
+            report.aslr_notf_last = {
+                "armed": int(m.group(1)),
+                "pending": int(m.group(2)),
+                "arm": int(m.group(3)),
+                "disarm": int(m.group(4)),
+                "gp": int(m.group(5)),
+                "hijacks": int(m.group(6)),
+                "applied": int(m.group(7)),
+            }
 
         # P3 FSELF / XO stats
         if m := _RE_P3_FSELF.search(line):
@@ -326,8 +416,72 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
             segv_fault = f"0x{m.group(1).lower()}"
         if m := _RE_SIGSEGV_RIP_OFF.search(line):
             segv_rip = m.group(1).strip()
+        if m := _RE_R0GDB_SETUP_FAIL.search(line):
+            detail = f"{m.group(1)} {m.group(2)}".strip()
+            _add_finding(
+                report,
+                "r0gdb_setup_failed",
+                "EchoStretch#100 / #141",
+                detail,
+            )
+        if m := _RE_R0GDB_RESTORE_AFFINITY_FAIL.search(line):
+            _add_finding(
+                report,
+                "r0gdb_restore_affinity_failed",
+                "EchoStretch#151 / PR #62",
+                f"r0gdb_restore_affinity failed {m.group(1)}".strip(),
+            )
+        if m := _RE_CRYPTO_URGENT_FAIL.search(line):
+            _add_finding(
+                report,
+                "crypto_urgent_failure",
+                "PR #40 diagnostics",
+                m.group(1).strip(),
+            )
+        if m := _RE_P3_BLOCK_REFUSED.search(line):
+            _add_finding(
+                report,
+                "p3_block_refused",
+                "PR #40 diagnostics",
+                m.group(1).strip(),
+            )
+        if m := _RE_P3_CTX_ALIAS.search(line):
+            _add_finding(
+                report,
+                "p3_loadable_ctx_alias",
+                "PR #59 / EchoStretch#147",
+                m.group(1).strip(),
+            )
+        if _RE_PPFSCLEANUP_WMESG.search(line):
+            saw_wmesg_ppfscleanup = True
+        if _RE_CLEANUP_ERR40.search(line):
+            saw_cleanup_err40 = True
+            saw_cleanup_emulated_after_err40 = False
+        elif saw_cleanup_err40 and _RE_CLEANUP_EMULATED.search(line):
+            saw_cleanup_emulated_after_err40 = True
 
     # Post-scan structural findings
+    if saw_post_wake_eio is not None:
+        _add_finding(
+            report,
+            "post_wake_a53_eio_storm",
+            "Issues #43 / #56 / PR #61",
+            f"Post-wake A53/PFS storage error after S3 resume ({saw_post_wake_eio})",
+        )
+    if saw_wmesg_ppfscleanup:
+        _add_finding(
+            report,
+            "ppfscleanup_deadlock",
+            "EchoStretch#110",
+            "Failed mountppfs cleanup wedge (wmesg=ppfscleanup)",
+        )
+    elif saw_cleanup_err40 and not saw_cleanup_emulated_after_err40:
+        _add_finding(
+            report,
+            "ppfscleanup_deadlock",
+            "EchoStretch#110",
+            "cleanup_a53io_pkg_keys() error=-40 without subsequent P2 cleanup emulation / umount completion",
+        )
     if segv_fault is not None:
         detail = f"SIGSEGV fault={segv_fault}" + (f" ({segv_rip})" if segv_rip else "")
         _add_finding(report, "user_sigsegv", "Issue #22 / crash triage", detail)
@@ -374,6 +528,35 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
             f"DIAG P3 fself last_fail={report.p3_fself_last['last_fail']}",
         )
 
+    if report.p3_file_drop_max > 0:
+        _add_finding(
+            report,
+            "p3_file_log_drop",
+            "Issue #43 / PR #44 (KSTUFF_P3_FILE_LOG=0)",
+            f"/data/kstuff_p3.log queue dropped up to {report.p3_file_drop_max} line(s)",
+        )
+    if report.p3_klog_drop_max > 0:
+        _add_finding(
+            report,
+            "p3_klog_drop",
+            "P3 klog queue pressure",
+            f"P3 klog queue dropped up to {report.p3_klog_drop_max} line(s)",
+        )
+    if report.p3_fsync_slow_max_ms >= 1000:
+        _add_finding(
+            report,
+            "p3_fsync_slow",
+            "EchoStretch#118 / PR #44 (KSTUFF_P3_FILE_LOG=0)",
+            f"/data/kstuff_p3.log fsync blocked up to {report.p3_fsync_slow_max_ms} ms",
+        )
+    if report.p3_lock_heals > 0:
+        _add_finding(
+            report,
+            "p3_lock_healed",
+            "P3 lock recovery",
+            f"heals={report.p3_lock_heals}, rearms={report.p3_lock_rearms}",
+        )
+
     non_empty = [ln.strip() for ln in lines if ln.strip()]
     report.last_lines = non_empty[-3:]
     return report
@@ -391,11 +574,12 @@ def format_text(path: Path, sessions: list[SessionReport]) -> str:
     out: list[str] = [f"=== {path} ({len(sessions)} session(s)) ==="]
     for s in sessions:
         fw = s.firmware or "unknown"
-        p3 = (
-            f"deny={s.p3_config['deny']} noxo={s.p3_config['noxo']}"
-            if s.p3_config
-            else "none"
-        )
+        if s.p3_config:
+            p3 = f"deny={s.p3_config['deny']} noxo={s.p3_config['noxo']}"
+            if "file" in s.p3_config:
+                p3 += f" file={s.p3_config['file']}"
+        else:
+            p3 = "none"
         install_state = (
             "ok"
             if s.install_succeeded
@@ -420,6 +604,12 @@ def format_text(path: Path, sessions: list[SessionReport]) -> str:
             x = s.p3_xo_summary
             out.append(
                 f"  xo summary: eligible={x['eligible']} listed={x['listed']} present={x['present']}"
+            )
+        if s.aslr_notf_last:
+            a = s.aslr_notf_last
+            out.append(
+                f"  aslr_notf: arm={a['arm']} disarm={a['disarm']} gp={a['gp']} "
+                f"hijacks={a['hijacks']} applied={a['applied']}"
             )
         for finding in s.findings:
             out.append(

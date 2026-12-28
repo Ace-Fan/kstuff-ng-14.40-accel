@@ -23,7 +23,7 @@ void fpkglog_printf(const char *fmt, ...)
         return;
     if((size_t)n >= sizeof(line))
         n = sizeof(line) - 1;
-#if KSTUFF_FSELF_P3
+#if KSTUFF_FSELF_P3 && KSTUFF_P3_FILE_LOG
     p3_file_sink(line, (size_t)n);
 #endif
     klog_printf("%s", line);

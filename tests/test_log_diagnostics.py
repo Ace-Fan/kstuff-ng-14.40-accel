@@ -114,6 +114,92 @@ class LogDiagnosticsTests(unittest.TestCase):
             self.assertEqual(parsed[0]["sessions"][0]["firmware"], "1420")
             self.assertTrue(parsed[0]["sessions"][0]["install_succeeded"])
 
+    def test_detects_v016_pr40_pr44_and_110_141_signatures(self) -> None:
+        sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff5555",
+            "1.1 kstuff-ng: DIAG fwver=0x1423; entering CFI/int3-hook setup",
+            "1.2 kstuff-ng: DIAG P3 relay start (deny=0 noxo=1 file=0 writer=-1 klog=0)",
+            "1.3 kstuff-ng: r0gdb_setup: bind_to_some_cpu failed (tid=101 get_rv=0 get_err=0 mask=0xffff fail_mask=0xffff last_err=1)",
+            "2.0 kstuff-k: #12 crypto rejected fake handle op=2108000 handle=13000101 src=0 dst=0 len=0 pos=0 keys=0",
+            "2.1 kstuff-k: #13 P3 block refused id=2 out=4000 staged=2000 dst=1000 src=2000",
+            "3.0 cleanup_a53io_pkg_keys() line=25062 error=-40 0xffffffd8",
+            "3.1 kstuff-ng: DIAG P2 scope[0] td=0xffff8b6680c28000 state=0x100000003 p2=0xd tdstate=1 wchan=0xffff8b5e28327800 wmesg=ppfscleanup",
+            "4.0 kstuff-ng: DIAG P3 alive ms=1070513 acquired=12784 trace=5485 mblk=1890 blk=1371 live=0 klog_out=2360 klog_drop=3 file_out=606 file_drop=853",
+            "4.1 kstuff-ng: DIAG P3 fsync slow ms=12082902 bytes=83",
+            "4.2 kstuff-ng: DIAG P3 lock acquired=100 pass=100 returns=100 sleeps=1 wakes=1 restarts=0 handoffs=1 spins=0 handovers=0 handover_ret=0x0 heals=2 rearms=3 word=0x1",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, sample)
+        self.assertEqual(
+            report.p3_config,
+            {"deny": 0, "noxo": 1, "file": 0, "writer": -1, "klog": 0},
+        )
+        self.assertEqual(report.p3_klog_drop_max, 3)
+        self.assertEqual(report.p3_file_drop_max, 853)
+        self.assertEqual(report.p3_fsync_slow_max_ms, 12082902)
+        self.assertEqual(report.p3_lock_heals, 2)
+        self.assertEqual(report.p3_lock_rearms, 3)
+        codes = {f["code"] for f in report.findings}
+        self.assertEqual(
+            codes,
+            {
+                "r0gdb_setup_failed",
+                "crypto_urgent_failure",
+                "p3_block_refused",
+                "ppfscleanup_deadlock",
+                "p3_klog_drop",
+                "p3_file_log_drop",
+                "p3_fsync_slow",
+                "p3_lock_healed",
+            },
+        )
+        rendered = analyze_kstuff_log.format_text(Path("sample.log"), [report])
+        self.assertIn("file=0", rendered)
+
+    def test_detects_pr61_s3_reuse_false_shutdown_and_affinity_signatures(self) -> None:
+        sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff6666",
+            "1.1 kstuff-ng: DIAG fwver=0x1442; entering CFI/int3-hook setup",
+            "1.2 kstuff-ng: r0gdb_restore_affinity failed (tid=101 mask=0xea00 err=1)",
+            "2.0 kstuff-ng: DIAG ASLR armed=0 pending=0 arm=12 disarm=12 gp=4 hijacks=1 applied=1",
+            "2.5 kstuff-k: #99 P3 loadable ctx alias id=7 slot_id=9 ctx=0xffff8000",
+            "3.0 kstuff-ng: lifecycle: SHUTDOWN_ON_GOING; closing FPKG readiness and A53 transport",
+            "4.0 kstuff-ng: lifecycle: left SHUTDOWN_ON_GOING; monitor resumed state=500",
+            "5.0 kstuff-ng: fpkg-resume: security_flags bit 0x04 restored",
+            "5.1 kstuff-ng: fpkg-resume: reusing resident FPKG patch",
+            "6.0 [IOD] process_completion: error opc: 0x24, ec: 0x2c, ering: 0x10",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, sample)
+        self.assertEqual(
+            report.aslr_notf_last,
+            {"armed": 0, "pending": 0, "arm": 12, "disarm": 12, "gp": 4, "hijacks": 1, "applied": 1},
+        )
+        codes = {f["code"] for f in report.findings}
+        self.assertEqual(
+            codes,
+            {
+                "r0gdb_restore_affinity_failed",
+                "p3_loadable_ctx_alias",
+                "false_shutdown_on_rest_mode",
+                "s3_reused_resident_patch",
+                "post_wake_a53_eio_storm",
+            },
+        )
+        rendered = analyze_kstuff_log.format_text(Path("sample.log"), [report])
+        self.assertIn("aslr_notf: arm=12 disarm=12 gp=4 hijacks=1 applied=1", rendered)
+
+    def test_benign_p2_unmount_error40_is_not_flagged_as_deadlock(self) -> None:
+        sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff7777",
+            "1.1 kstuff-ng: DIAG fwver=0x1423; entering CFI/int3-hook setup",
+            "2.0 cleanup_a53io_pkg_keys() line=25062 error=-40 0xffffffd8",
+            "2.1 cleanup_a53io_pkg_keys() line=25066 error=-40 0xffffffd8",
+            "2.2 kstuff-ng: DIAG P2 cleanup planted=1 emulated=1 last_fail=0x0",
+            "2.3 umount finished 0",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, sample)
+        codes = {f["code"] for f in report.findings}
+        self.assertNotIn("ppfscleanup_deadlock", codes)
+
 
 if __name__ == "__main__":
     unittest.main()

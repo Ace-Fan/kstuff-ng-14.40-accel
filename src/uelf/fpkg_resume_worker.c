@@ -1,9 +1,51 @@
 #include "fpkg_resume_worker.h"
 #include "utils.h"
 #include "shared_area.h"
+#include "fakekeys.h"
 #include "fpkg-control.h"
 #include "fpkg-firmware-profile.h"
 #include <errno.h>
+
+static int is_resume_synthetic_or_native_fake_pair(uint32_t xts, uint32_t cmac,
+                                                   uint32_t xts_index,
+                                                   uint32_t cmac_index)
+{
+    if(xts == UINT32_MAX - 2U && cmac == UINT32_MAX - 3U)
+        return 1;
+#if KSTUFF_FPKG_P2
+    /* Native AES-XTS debug PS5 FPKGs allocate 0x13<gen:16><idx+1:8> fake
+     * handles paired with synthetic A53IO indices (0xff / 0xfe) and are not
+     * registered in SBE or flagged in gp_probe.legacy_fake_mask. */
+    if(xts_index != 0xffU || cmac_index != 0xfeU)
+        return 0;
+    if((xts & 0xff000000U) != 0x13000000U || (cmac & 0xff000000U) != 0x13000000U)
+        return 0;
+    uint16_t gen_xts = (uint16_t)((xts >> 8) & 0xffffU);
+    uint16_t gen_cmac = (uint16_t)((cmac >> 8) & 0xffffU);
+    uint8_t slot_xts = (uint8_t)(xts & 0xffU);
+    uint8_t slot_cmac = (uint8_t)(cmac & 0xffU);
+    if(!gen_xts || !gen_cmac || !slot_xts || !slot_cmac
+    || slot_xts > SHARED_FAKE_KEY_SLOTS || slot_cmac > SHARED_FAKE_KEY_SLOTS
+    || slot_xts == slot_cmac)
+        return 0;
+    int idx_xts = (int)slot_xts - 1;
+    int idx_cmac = (int)slot_cmac - 1;
+    if(idx_xts < 63 && idx_cmac < 63)
+    {
+        uint64_t bits = (UINT64_C(1) << idx_xts) | (UINT64_C(1) << idx_cmac);
+        if((__atomic_load_n(&shared_area.gp_probe.legacy_fake_mask,
+                            __ATOMIC_ACQUIRE) & bits) == bits)
+            return 0;
+    }
+    uint8_t tmp[32];
+    return get_fake_key(idx_xts, gen_xts, tmp)
+        && get_fake_key(idx_cmac, gen_cmac, tmp);
+#else
+    (void)xts_index;
+    (void)cmac_index;
+    return 0;
+#endif
+}
 
 extern char sceSblServiceMailbox[];
 extern char syscall_after[];
@@ -85,7 +127,7 @@ int try_schedule_fpkg_resume_worker(uint64_t *regs, const uint64_t *args,
                          sizeof(worker_type)) &&
        !copy_from_kernel(&worker_suspend, worker + 0xe5,
                          sizeof(worker_suspend)) &&
-       xts == UINT32_MAX - 2U && cmac == UINT32_MAX - 3U &&
+       is_resume_synthetic_or_native_fake_pair(xts, cmac, xts_index, cmac_index) &&
        xts_index != UINT32_MAX && cmac_index != UINT32_MAX &&
        pending == 1 && (worker_type & 0x20) && (worker_suspend & 1))
     {

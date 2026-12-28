@@ -15,6 +15,7 @@ CFLAGS += -Wno-string-plus-int
 FPKG_RESUME_TIMEOUT_US ?= 60000000
 KSTUFF_OBS ?= 0
 KSTUFF_RIK_PROBE ?= 0
+KSTUFF_DIAG_SLOW ?= $(KSTUFF_RIK_PROBE)
 # 14.xx: build the KELF trap path without ring-0 single-step (the hypervisor never returns a kernel #DB)
 KSTUFF_KELF_NO_TF ?= 1
 KSTUFF_DIAG_SKIP_SHELLCORE ?= 0
@@ -54,7 +55,9 @@ $(error KSTUFF_KLOGK requires KSTUFF_KELF_NO_TF=1)
 endif
 endif
 KSTUFF_FSELF_P3_NOXO ?= 1
-CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE) -DKSTUFF_DIAG_TEXTDUMP=$(KSTUFF_DIAG_TEXTDUMP) -DKSTUFF_DIAG_MARKERS=$(KSTUFF_DIAG_MARKERS) -DKSTUFF_DIAG_RETAIL_PROBE=$(KSTUFF_DIAG_RETAIL_PROBE)
+# 14.xx diagnostic file logger (/data/kstuff_p3.log); off by default to avoid unbounded SSD writes
+KSTUFF_P3_FILE_LOG ?= 0
+CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_P3_FILE_LOG=$(KSTUFF_P3_FILE_LOG) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE) -DKSTUFF_DIAG_TEXTDUMP=$(KSTUFF_DIAG_TEXTDUMP) -DKSTUFF_DIAG_MARKERS=$(KSTUFF_DIAG_MARKERS) -DKSTUFF_DIAG_RETAIL_PROBE=$(KSTUFF_DIAG_RETAIL_PROBE)
 ifneq ($(KSTUFF_DIAG_STDOUT),0)
 CPPFLAGS += -Dklog_printf=diag_klog_printf
 else
@@ -71,6 +74,11 @@ endif
 ifneq ($(KSTUFF_OBS),0)
 ifneq ($(KSTUFF_OBS),1)
 $(error KSTUFF_OBS must be 0 or 1)
+endif
+endif
+ifneq ($(KSTUFF_P3_FILE_LOG),0)
+ifneq ($(KSTUFF_P3_FILE_LOG),1)
+$(error KSTUFF_P3_FILE_LOG must be 0 or 1)
 endif
 endif
 
@@ -196,7 +204,7 @@ modules:
 
 BEARSSL_LIB := $(BEARSSL)/build/libbearssl.a
 BEARSSL_CC  := $(HOSTCC) -nostdlib -nostdinc -isystem $(BSD_HDRS) -O3 -march=znver2 -g \
-                -ffreestanding -ffunction-sections -fdata-sections -fvisibility=hidden \
+                -ffreestanding -fno-stack-protector -ffunction-sections -fdata-sections -fvisibility=hidden \
                 -include "$(abspath $(MODULE)/overrides.h)"
 
 $(BEARSSL_LIB): $(MODULE)/overrides.h | modules
@@ -276,6 +284,11 @@ src/uelf/uelf: $(wildcard src/uelf/*.c) $(wildcard src/uelf/*.h) \
 	  -DKSTUFF_OBS=$(KSTUFF_OBS) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_DIAG_RETAIL_PROBE=$(KSTUFF_DIAG_RETAIL_PROBE) $(wildcard src/uelf/*.c) \
 	  $(BEARSSL_LIB) $(ISAL_LIB) \
 	  -o $@ -Wl,-z,max-page-size=4096
+	@# UELF has no TLS, so a stack-protector read of %fs:0x28 faults and hangs
+	@# the console; some distro compilers enable it by default.
+	@if LC_ALL=C grep -q __stack_chk_fail $@; then \
+	  echo "error: $@ uses the stack protector; run make clean and rebuild" >&2; rm -f $@; exit 1; \
+	fi
 
 src/uelf/uelf.bin: src/uelf/uelf
 	$(HOSTOBJCOPY) --strip-all $< $@
