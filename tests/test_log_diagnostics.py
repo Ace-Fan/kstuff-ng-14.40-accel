@@ -49,6 +49,18 @@ class LogDiagnosticsTests(unittest.TestCase):
         codes = {f["code"] for f in s2.findings}
         self.assertIn("install_stalled_before_worker", codes)
 
+    def test_detects_stall_without_writable_test_race(self) -> None:
+        sample = [
+            "10.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff5555",
+            "10.1 kstuff-ng: DIAG fwver=0x1423; entering CFI/int3-hook setup",
+            "11.0 kstuff-ng: fpkg: alias-1423 DMA worker verified, race R-X L2[0x1C9]",
+            "20.0 kstuff-ng: DIAG P3 writer hb stage=p2 for_ms=9000 iter=1 klog_busy_ms=0",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, sample)
+        codes = {f["code"] for f in report.findings}
+        self.assertIn("install_stalled_before_worker", codes)
+        self.assertIn("race_rx", report.install_stages)
+
     def test_detects_resumed_install_stall_and_watchdog_underflow(self) -> None:
         sample = [
             "10.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff4444",
