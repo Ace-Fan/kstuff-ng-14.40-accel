@@ -1840,6 +1840,8 @@ static int scan_and_patch_shellcore_text(
 
 #if KSTUFF_DLC_DIAG
 #define SHELLCORE_DLC_DIAG_MAP_SIZE 0x2000
+#define SHELLCORE_DLC_DIAG_CODE_SIZE 0x1000
+#define SHELLCORE_DLC_DIAG_DATA_OFFSET 0x1000
 #define DLC_DIAG_DISPATCH_OFFSET 0x17a0ull
 #define DLC_DIAG_MOUNT_OFFSET 0x8040f0ull
 #define DLC_DIAG_PKG_OFFSET 0x822d60ull
@@ -1867,11 +1869,17 @@ static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
     static const uint64_t dispatch_orig_placeholder = 0x1122334455667791ull;
     static const uint64_t mount_orig_placeholder = 0x1122334455667792ull;
     static const uint64_t pkg_orig_placeholder = 0x1122334455667793ull;
+    static const uint64_t dispatch_counter_placeholder = 0x11223344556677a1ull;
+    static const uint64_t dispatch_slots_placeholder = 0x11223344556677a2ull;
+    static const uint64_t mount_counter_placeholder = 0x11223344556677a3ull;
+    static const uint64_t mount_slots_placeholder = 0x11223344556677a4ull;
+    static const uint64_t pkg_counter_placeholder = 0x11223344556677a5ull;
+    static const uint64_t pkg_slots_placeholder = 0x11223344556677a6ull;
 
     const size_t blob_size = (size_t)((uintptr_t)dlc_diag_blob_end
                                     - (uintptr_t)dlc_diag_blob_start);
     static unsigned char prepared_blob[SHELLCORE_DLC_DIAG_MAP_SIZE];
-    if(blob_size == 0 || blob_size > sizeof(prepared_blob))
+    if(blob_size == 0 || blob_size > SHELLCORE_DLC_DIAG_CODE_SIZE)
         return 0;
 
     const uint64_t dispatch_site = shellcore_base + DLC_DIAG_DISPATCH_OFFSET;
@@ -1947,6 +1955,30 @@ static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
                        SHELLCORE_DLC_DIAG_MAP_SIZE, 0, 0, 0, 0);
         return shellcore_fpkg_fail("dlc diag: wrapper mlock failed");
     }
+    const uint64_t data_base = wrapper_base + SHELLCORE_DLC_DIAG_DATA_OFFSET;
+    if(replace_shellcore_blob_u64(prepared_blob, blob_size,
+                                  dispatch_counter_placeholder,
+                                  data_base + 0x00, 1)
+    || replace_shellcore_blob_u64(prepared_blob, blob_size,
+                                  dispatch_slots_placeholder,
+                                  data_base + 0x20, 1)
+    || replace_shellcore_blob_u64(prepared_blob, blob_size,
+                                  mount_counter_placeholder,
+                                  data_base + 0x08, 1)
+    || replace_shellcore_blob_u64(prepared_blob, blob_size,
+                                  mount_slots_placeholder,
+                                  data_base + 0x420, 1)
+    || replace_shellcore_blob_u64(prepared_blob, blob_size,
+                                  pkg_counter_placeholder,
+                                  data_base + 0x10, 1)
+    || replace_shellcore_blob_u64(prepared_blob, blob_size,
+                                  pkg_slots_placeholder,
+                                  data_base + 0x820, 1))
+    {
+        remote_syscall(pid, SYS_munmap, wrapper_base,
+                       SHELLCORE_DLC_DIAG_MAP_SIZE, 0, 0, 0, 0);
+        return shellcore_fpkg_fail("dlc diag: wrapper data patch failed");
+    }
     if(phys_copyin(wrapper_base, prepared_blob, blob_size, dmap, cr3)
     || verify_shellcore_blob(wrapper_base, prepared_blob, blob_size,
                              dmap, cr3))
@@ -1956,7 +1988,7 @@ static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
         return shellcore_fpkg_fail("dlc diag: wrapper write verification failed");
     }
     if(remote_syscall(pid, SYS_mprotect, wrapper_base,
-                      SHELLCORE_DLC_DIAG_MAP_SIZE,
+                      SHELLCORE_DLC_DIAG_CODE_SIZE,
                       PROT_READ | PROT_EXEC, 0, 0, 0))
     {
         remote_syscall(pid, SYS_munmap, wrapper_base,

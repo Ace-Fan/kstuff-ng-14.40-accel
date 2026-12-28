@@ -5,6 +5,10 @@ default rel
 ; They log through the existing FPKG control syscall (mode TRACE) so the
 ; addresses/statuses end up in the klog/kstuff P3 log without needing any
 ; user pointers or temporary allocations in ShellCore.
+;
+; The code page stays RX. Per-call return addresses live in a separate RW
+; data page, in a 64-slot ring per hook, carried through the hooked function
+; in the callee-saved R15 (restored before returning to the original caller).
 
 %define FPKG_CONTROL_MAGIC      0x505052504C41494E
 %define FPKG_CONTROL_SYSCALL    0x700000027
@@ -17,9 +21,15 @@ default rel
 %define DISPATCH_ENTRY_MARKER   0x1122334455667781
 %define MOUNT_ENTRY_MARKER      0x1122334455667782
 %define PKG_ENTRY_MARKER        0x1122334455667783
+%define DISPATCH_COUNTER_PTR    0x11223344556677A1
+%define DISPATCH_SLOTS_PTR      0x11223344556677A2
+%define MOUNT_COUNTER_PTR       0x11223344556677A3
+%define MOUNT_SLOTS_PTR         0x11223344556677A4
+%define PKG_COUNTER_PTR         0x11223344556677A5
+%define PKG_SLOTS_PTR           0x11223344556677A6
 
 ; Trace values used (arg0/stage >= 10 is logged by control_fpkg_plaintext_request):
-;   20 AppContent dispatcher entry (value = command id in rcx at 0x17a0)
+;   20 AppContent dispatcher entry (value = command id in EDX at 0x17a0)
 ;   21 AppContent dispatcher return (value = return status)
 ;   22 MountAddcont entry (value = first argument)
 ;   23 MountAddcont return (value = return status)
@@ -42,20 +52,29 @@ fpkg_control_diag:
     add rsp, 8
     ret
 
-; Save the caller's return address in a per-hook slot, log the entry, restore
-; the argument registers, replace the return address with the return stub and
-; enter the trampoline that replays the original prologue.
-%macro DIAG_HOOK_ENTRY 5
+; %1 name, %2 entry stage, %3 entry value reg32, %4 entry marker,
+; %5 return stage, %6 counter pointer placeholder, %7 slots pointer placeholder
+%macro DIAG_HOOK_ENTRY 7
     dq %4
 %1_entry:
+    mov r11, %6
+    mov eax, 1
+    lock xadd qword [r11], rax
+    and eax, 63
+    shl rax, 4
+    mov r11, %7
+    add rax, r11
+    mov [rax + 8], r15
+    mov r11, [rsp]
+    mov [rax], r11
+    mov r15, rax
+
     push rdi
     push rsi
     push rdx
     push rcx
     push r8
     push r9
-    mov rax, [rsp + 48]
-    mov [%1_saved_ret], rax
     mov r8d, %3
     mov esi, FPKG_CONTROL_TRACE
     mov edx, %2
@@ -69,13 +88,14 @@ fpkg_control_diag:
     pop rdx
     pop rsi
     pop rdi
-    lea rax, [%1_return]
-    mov [rsp], rax
+
+    lea r11, [%1_return]
+    mov [rsp], r11
     jmp %1_tramp
 
 %1_return:
     push rax
-    mov r8, [rsp]
+    mov r8d, eax
     mov esi, FPKG_CONTROL_TRACE
     mov edx, %5
     xor r9d, r9d
@@ -83,15 +103,14 @@ fpkg_control_diag:
     call fpkg_control_diag
     add rsp, 8
     pop rax
-    mov r11, [%1_saved_ret]
+    mov r11, [r15]
+    mov r15, [r15 + 8]
     jmp r11
-
-%1_saved_ret: dq 0
 %endmacro
 
 ; AppContent command dispatcher adapter (original vtable entry 0x17a0):
 ; first 16 bytes replayed in dispatch_tramp, jump back to +16.
-DIAG_HOOK_ENTRY dispatch, STAGE_DISPATCH_IN, ecx, DISPATCH_ENTRY_MARKER, STAGE_DISPATCH_OUT
+DIAG_HOOK_ENTRY dispatch, STAGE_DISPATCH_IN, edx, DISPATCH_ENTRY_MARKER, STAGE_DISPATCH_OUT, DISPATCH_COUNTER_PTR, DISPATCH_SLOTS_PTR
 dispatch_tramp:
     mov rax, r9
     mov r9d, dword [rsp + 8]
@@ -104,7 +123,7 @@ dispatch_orig_ptr: dq DISPATCH_ORIG_PTR
 
 ; sceProcessStarter::MountAddcont (0x8040f0): first 12 bytes are the
 ; push rbp/mov rbp/push r15..r12 prologue; jump back to +12.
-DIAG_HOOK_ENTRY mount, STAGE_MOUNT_IN, edi, MOUNT_ENTRY_MARKER, STAGE_MOUNT_OUT
+DIAG_HOOK_ENTRY mount, STAGE_MOUNT_IN, edi, MOUNT_ENTRY_MARKER, STAGE_MOUNT_OUT, MOUNT_COUNTER_PTR, MOUNT_SLOTS_PTR
 mount_tramp:
     push rbp
     mov rbp, rsp
@@ -117,7 +136,7 @@ mount_tramp:
 mount_orig_ptr: dq MOUNT_ORIG_PTR
 
 ; sceProcessStarter::AddcontMountPkg (0x822d60): same 12-byte prologue.
-DIAG_HOOK_ENTRY pkg, STAGE_PKG_IN, r9d, PKG_ENTRY_MARKER, STAGE_PKG_OUT
+DIAG_HOOK_ENTRY pkg, STAGE_PKG_IN, r9d, PKG_ENTRY_MARKER, STAGE_PKG_OUT, PKG_COUNTER_PTR, PKG_SLOTS_PTR
 pkg_tramp:
     push rbp
     mov rbp, rsp
