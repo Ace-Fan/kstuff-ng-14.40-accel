@@ -63,18 +63,15 @@ _Static_assert(MSGBUF_WORKER_UPLOAD_SIZE <= MSGBUF_NEW_MAX_LANDING_SPAN &&
 #define ALIAS_1423_DISPATCH_VA   0x11F1D0ULL
 #define ALIAS_1423_DISPATCH_LEN  0x290U
 #define ALIAS_1423_UXN_BIT       0x0040000000000000ULL
-#define ALIAS_1423_TEST_DESC     0x78000751ULL
+#define ALIAS_1423_TEST_DESC     0x78000751ULL /* legacy pre-60a5937 L2[0x1C8] */
 #define ALIAS_1423_EXEC_DESC     0x780007D1ULL
 #define ALIAS_1423_STOCK_TEST    0x79000741ULL
 #define ALIAS_1423_STOCK_EXEC    0x79200741ULL
-#define ALIAS_1423_TEST_VA       0x79000C00ULL
 #define ALIAS_1423_EXEC_VA       0x79200C00ULL
-#define ALIAS_1423_LANDING       0x19E000ULL
 #define ALIAS_1423_BLOB_OFF      0xC00U
 #define ALIAS_1423_BLOB_SIZE     0x3B8U
 #define ALIAS_1423_CONFIG_OFF    0x380U
 #define ALIAS_1423_RESP_OFF      0x4000U
-#define ALIAS_1423_T_TEST        0x88002E30ULL
 #define ALIAS_1423_T_EXEC        0x88002E38ULL
 /* L2[0x1CC] (VA 0x79800000) aliases PA 0x88000000 with AttrIdx4 Normal WB.
  * Writing the dispatch gate through this cacheable alias keeps the A53
@@ -82,12 +79,9 @@ _Static_assert(MSGBUF_WORKER_UPLOAD_SIZE <= MSGBUF_NEW_MAX_LANDING_SPAN &&
 #define ALIAS_1423_L2_DISP_IDX   0x1CCU
 #define ALIAS_1423_L2_DISP_DESC  0x88000751ULL
 #define ALIAS_1423_T_L2_DISP     0x88002E50ULL
+#define ALIAS_1423_GATE_VA       0x11F2A0ULL
 #define ALIAS_1423_T_GATE        0x7981F2A0ULL
-
-static int alias_1423_read_u64(uint64_t va, uint64_t *out) {
-    return a53_transport_alias_read_1423(va, ALIAS_1423_LANDING,
-                                         out, sizeof(*out));
-}
+#define ALIAS_1423_READ_SPAN     0x1000ULL
 
 static int alias_l2_firmware_supported(uint32_t firmware) {
     return firmware == 0x14000000U || firmware == 0x14100000U ||
@@ -170,15 +164,17 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
         return FPKG_PATCH_FAILURE;
     }
     const int l2_buf_ok = (buf_desc & ~ALIAS_1423_UXN_BIT) == 0x78000741ULL;
-    const int l2_stock = l2_buf_ok &&
-        (test_desc & ~ALIAS_1423_UXN_BIT) == ALIAS_1423_STOCK_TEST &&
+    const int l2_test_stock = (test_desc & ~ALIAS_1423_UXN_BIT) == ALIAS_1423_STOCK_TEST;
+    const int l2_test_rw = test_desc == ALIAS_1423_TEST_DESC;
+    const int l2_stock = l2_buf_ok && l2_test_stock &&
         (exec_desc & ~ALIAS_1423_UXN_BIT) == ALIAS_1423_STOCK_EXEC;
     /* Non-S3 revalidation (e.g. FPKG_SUSPEND_CANCEL, Connected Standby without
      * A53 reset, or state_changed retry) leaves our alias PTEs in place while
      * the worker already restored the stock dispatch table. Recognize that
-     * state and skip the three L2 races instead of failing with not-stock. */
+     * state (with L2[0x1C8] still stock, or writable if an older build ran)
+     * and skip the L2 races instead of failing with not-stock. */
     const int l2_already_installed = l2_buf_ok &&
-        test_desc == ALIAS_1423_TEST_DESC &&
+        (l2_test_stock || l2_test_rw) &&
         exec_desc == ALIAS_1423_EXEC_DESC &&
         disp_desc == ALIAS_1423_L2_DISP_DESC;
     if (!l2_stock && !l2_already_installed) {
@@ -239,48 +235,11 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
 
     if (l2_already_installed) {
         klog_printf("kstuff-ng: fpkg: alias-1423 L2 aliases already installed; skipping L2 races\n");
-        if (a53_transport_alias_read_1423(ALIAS_1423_TEST_VA,
-                                          ALIAS_1423_TEST_VA + 0x1000ULL,
-                                          verify, sizeof(verify)) != 0 ||
-            memcmp(verify, blob, sizeof(blob)) != 0) {
-            klog_printf("kstuff-ng: fpkg: [!] alias-1423 existing writable alias readback mismatch\n");
-            return FPKG_PATCH_REBOOT_REQUIRED;
-        }
     } else {
-    /* From here on A53 page tables are mutated: any failure needs a reboot. */
-    klog_printf("kstuff-ng: fpkg: alias-1423 race writable test L2[0x1C8] -> 0x%llx\n",
-                (unsigned long long)ALIAS_1423_TEST_DESC);
-    {
-        int ok = 0;
-        for (unsigned attempt = 1; attempt <= 3 && !ok; attempt++) {
-            if (a53_transport_alias_race_1423(ALIAS_1423_T_TEST,
-                                              (uint32_t)ALIAS_1423_TEST_DESC) != 0) {
-                klog_printf("kstuff-ng: fpkg: [!] alias-1423 test race failed\n");
-                return FPKG_PATCH_REBOOT_REQUIRED;
-            }
-            if (alias_1423_read_u64(ALIAS_1423_L2_TABLE_VA + 0x1C8U * 8U,
-                                    &test_desc) != 0)
-                break;
-            if (test_desc == ALIAS_1423_TEST_DESC)
-                ok = 1;
-            else
-                klog_printf("kstuff-ng: fpkg: alias-1423 test race retry %u readback 0x%llx\n",
-                            attempt, (unsigned long long)test_desc);
-        }
-        if (!ok) {
-            klog_printf("kstuff-ng: fpkg: [!] alias-1423 test PTE readback 0x%llx\n",
-                        (unsigned long long)test_desc);
-            return FPKG_PATCH_REBOOT_REQUIRED;
-        }
-    }
-    if (a53_transport_alias_read_1423(ALIAS_1423_TEST_VA,
-                                      ALIAS_1423_TEST_VA + 0x1000ULL,
-                                      verify, sizeof(verify)) != 0 ||
-        memcmp(verify, blob, sizeof(blob)) != 0) {
-        klog_printf("kstuff-ng: fpkg: [!] alias-1423 writable alias readback mismatch\n");
-        return FPKG_PATCH_REBOOT_REQUIRED;
-    }
-    klog_printf("kstuff-ng: fpkg: alias-1423 writable alias verified, race R-X L2[0x1C9]\n");
+    /* From here on A53 page tables are mutated: any failure needs a reboot.
+     * DMA readback plus stock L1[1]/L2[0x1C0] and merged L2[0x1C9]/L2[0x1CC]
+     * PTE checks replace the redundant writable L2[0x1C8] test race. */
+    klog_printf("kstuff-ng: fpkg: alias-1423 DMA worker verified, race R-X L2[0x1C9]\n");
     {
         /* L2[0x1C9] (exec) and L2[0x1CC] (dispatch alias) are two entries in
          * the same 0x28-byte window: race both, then verify both in ONE A53
@@ -342,7 +301,9 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
              * the low-VA readback and the A53 dispatcher see the new entry
              * without the old 1.5 MB cache-eviction read (~2.9 s). */
             memset(gate, 0, sizeof(gate));
-            if (a53_transport_alias_read_1423(0x11F2A0ULL, ALIAS_1423_LANDING,
+            if (a53_transport_alias_read_1423(ALIAS_1423_GATE_VA,
+                                              ALIAS_1423_GATE_VA +
+                                                  ALIAS_1423_READ_SPAN,
                                               gate, sizeof(gate)) != 0)
                 break;
             if (gate[0] == 0x28U && gate[1] == 0x28U &&

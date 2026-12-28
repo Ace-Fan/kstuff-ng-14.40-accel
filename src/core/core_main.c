@@ -1591,9 +1591,10 @@ static int scan_and_patch_rif_expiry(
     uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked)
 {
     enum {
-        // copyout() rides the pipe buffer; keep each read below its capacity.
+        // copyout() rides the pipe buffer; keep each read <= 4 KiB.
         CHUNK = 4 * 1024,
-        OVERLAP = 64,
+        HDR_LEN = 11,
+        TAIL_KEEP = HDR_LEN - 1,
         WINDOW_MAX = 0x800,
         JB_OFFSET = 5,
     };
@@ -1602,31 +1603,34 @@ static int scan_and_patch_rif_expiry(
     size_t scan_size = text_end - shellcore_base;
     if(scan_size > 32 * 1024 * 1024)
         scan_size = 32 * 1024 * 1024;
-    unsigned char* buf = mmap(0, CHUNK + OVERLAP,
+    unsigned char* buf = mmap(0, TAIL_KEEP + CHUNK,
                               PROT_READ | PROT_WRITE,
                               MAP_PRIVATE | MAP_ANON, -1, 0);
     if(buf == MAP_FAILED)
         return -1;
 
     uint64_t site = 0, dest = 0;
+    size_t tail = 0;
     for(size_t off = 0; off < scan_size && !site; off += CHUNK)
     {
         size_t primary = scan_size - off;
         if(primary > CHUNK)
             primary = CHUNK;
-        size_t length = primary + OVERLAP;
-        if(off + length > scan_size)
-            length = scan_size - off;
-        if(phys_copyout(buf, shellcore_base + off, length, dmap, cr3))
+        if(phys_copyout(buf + tail, shellcore_base + off, primary, dmap, cr3))
+        {
+            tail = 0;
             continue;
+        }
+        size_t total = tail + primary;
+        size_t base_off = off - tail;
 
-        for(size_t i = 0; i + 11 <= primary; i++)
+        for(size_t i = 0; i + HDR_LEN <= total; i++)
         {
             if(buf[i] != 0xB8 || buf[i + 1] != 0x0F || buf[i + 2] != 0x00
             || buf[i + 3] != 0xE9 || buf[i + 4] != 0x80
             || buf[i + 5] != 0x0F || buf[i + 6] != 0x82)
                 continue;
-            const uint64_t cand = off + i;
+            const uint64_t cand = base_off + i;
             unsigned char win[WINDOW_MAX];
             size_t win_len = scan_size - cand;
             if(win_len > sizeof(win))
@@ -1656,9 +1660,13 @@ static int scan_and_patch_rif_expiry(
                 dest = cand + k;
                 break;
             }
+            if(site)
+                break;
         }
+        tail = total < TAIL_KEEP ? total : TAIL_KEEP;
+        memmove(buf, buf + total - tail, tail);
     }
-    munmap(buf, CHUNK + OVERLAP);
+    munmap(buf, TAIL_KEEP + CHUNK);
     if(!site)
         return 0;
 
@@ -1696,8 +1704,8 @@ static int scan_and_patch_rif_ioctl_result(
     int pid, uint64_t shellcore_base, uint64_t text_end,
     uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked)
 {
-    // copyout() rides the pipe buffer; 4 KiB chunks stay well below its size.
-    enum { CHUNK = 4 * 1024, OVERLAP = 32, SIG_LEN = 9 };
+    // copyout() rides the pipe buffer; keep each read <= 4 KiB.
+    enum { CHUNK = 4 * 1024, SIG_LEN = 9, TAIL_KEEP = SIG_LEN - 1 };
     static const unsigned char sig[SIG_LEN] = {
         0x89, 0xF8, 0x85, 0xFF, 0x78, 0x01, 0xC3, 0x8D, 0x88
     };
@@ -1706,7 +1714,7 @@ static int scan_and_patch_rif_ioctl_result(
     size_t scan_size = text_end - shellcore_base;
     if(scan_size > 32 * 1024 * 1024)
         scan_size = 32 * 1024 * 1024;
-    unsigned char* buf = mmap(0, CHUNK + OVERLAP,
+    unsigned char* buf = mmap(0, TAIL_KEEP + CHUNK,
                               PROT_READ | PROT_WRITE,
                               MAP_PRIVATE | MAP_ANON, -1, 0);
     if(buf == MAP_FAILED)
@@ -1714,30 +1722,34 @@ static int scan_and_patch_rif_ioctl_result(
 
     uint64_t site = 0;
     int matches = 0;
+    size_t tail = 0;
     for(size_t off = 0; off < scan_size; off += CHUNK)
     {
         size_t primary = scan_size - off;
         if(primary > CHUNK)
             primary = CHUNK;
-        size_t length = primary + OVERLAP;
-        if(off + length > scan_size)
-            length = scan_size - off;
-        if(phys_copyout(buf, shellcore_base + off, length, dmap, cr3))
+        if(phys_copyout(buf + tail, shellcore_base + off, primary, dmap, cr3))
+        {
+            tail = 0;
             continue;
-        for(size_t i = 0; i + SIG_LEN <= primary; i++)
+        }
+        size_t total = tail + primary;
+        size_t base_off = off - tail;
+        for(size_t i = 0; i + SIG_LEN <= total; i++)
         {
             if(memcmp(buf + i, sig, sizeof(sig)) != 0)
                 continue;
             matches++;
             if(!site)
-                site = off + i;
+                site = base_off + i;
         }
+        tail = total < TAIL_KEEP ? total : TAIL_KEEP;
+        memmove(buf, buf + total - tail, tail);
     }
-    munmap(buf, CHUNK + OVERLAP);
+    munmap(buf, TAIL_KEEP + CHUNK);
     if(!site || matches != 1)
     {
-        if(matches > 1)
-            klog_printf("kstuff-ng: DIAG RIF ioctl result bypass skipped: %d matches\n", matches);
+        klog_printf("kstuff-ng: DIAG RIF ioctl result bypass skipped: %d matches\n", matches);
         return 0;
     }
 

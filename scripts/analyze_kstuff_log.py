@@ -235,7 +235,8 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
             in_install_cycle = True
             _record_stage(report.install_stages, "race_writable")
             last_stage_before_end = "race_writable"
-        if "writable alias verified" in line:
+        if "writable alias verified" in line or "race R-X L2[0x1C9]" in line:
+            in_install_cycle = True
             _record_stage(report.install_stages, "race_rx")
             last_stage_before_end = "race_rx"
         if m := _RE_GATE_RETRY.search(line):

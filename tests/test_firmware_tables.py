@@ -317,6 +317,36 @@ class FirmwareTablesTests(unittest.TestCase):
         self.assertIn("fpkg_p2_rearm_cleanup();", fpkg_c)
         self.assertIn("fpkg_p2_arm_cleanup_ctx(scope, ctx, td, 1);", fpkg_c)
 
+    def test_rif_scanners_and_alias_1423_hardening_invariants(self) -> None:
+        core_main = (REPO_ROOT / "src/core/core_main.c").read_text(encoding="utf-8")
+        for fn in ("scan_and_patch_rif_expiry", "scan_and_patch_rif_ioctl_result"):
+            idx = core_main.index(f"static int {fn}(")
+            body = core_main[idx : core_main.index("\nstatic int ", idx + 1)]
+            self.assertIn("TAIL_KEEP =", body)
+            self.assertIn("phys_copyout(buf + tail, shellcore_base + off, primary, dmap, cr3)", body)
+            self.assertIn("tail = 0;", body)
+            self.assertIn("<= total; i++)", body)
+            self.assertNotIn("primary + OVERLAP", body)
+        self.assertIn('DIAG RIF ioctl result bypass skipped: %d matches', core_main)
+        rif_idx = core_main.index("static int scan_and_patch_rif_ioctl_result(")
+        rif_body = core_main[rif_idx : core_main.index("\nstatic int ", rif_idx + 1)]
+        self.assertNotIn("if(matches > 1)", rif_body)
+
+        transport = (REPO_ROOT / "src/fpkg/a53_transport.c").read_text(encoding="utf-8")
+        self.assertIn("const uint8_t no_reply[ALIAS_1423_EMPTY_REPLY_SIZE] = {0};", transport)
+        self.assertIn("0x58U + sizeof(struct fpkg_bootstrap_deci_result) ==", transport)
+        self.assertIn("alias_1423_wait_reply(", transport)
+        self.assertIn("fpkg_bootstrap_decode_deci_result(", transport)
+        self.assertIn("a53_transport_alias_send_1423(request, REQ_SIZE, 0, 0, 0, 0,", transport)
+
+        backend = (REPO_ROOT / "src/fpkg/fpkg_msgbuf_backend.c").read_text(encoding="utf-8")
+        self.assertNotIn("ALIAS_1423_T_TEST", backend)
+        self.assertNotIn("ALIAS_1423_LANDING", backend)
+        self.assertIn("l2_test_stock || l2_test_rw", backend)
+        self.assertIn("ALIAS_1423_GATE_VA +", backend)
+        self.assertIn("ALIAS_1423_READ_SPAN", backend)
+        self.assertIn("(uint32_t)alias_l2_get_mmu_handler_va(profile->firmware)", backend)
+
 
 if __name__ == "__main__":
     unittest.main()
