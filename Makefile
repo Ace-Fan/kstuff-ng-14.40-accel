@@ -57,10 +57,11 @@ endif
 KSTUFF_FSELF_P3_NOXO ?= 1
 # 14.xx diagnostic file logger (/data/kstuff_p3.log); off by default to avoid unbounded SSD writes
 KSTUFF_P3_FILE_LOG ?= 0
-# Accel fork: A53 command-1 copy window for the 14.xx alias race. Fenix upstream
-# keeps the full 0x171140 image copy; 0x2000 covers the 0x4044 builder read and
-# was validated on 14.40 retail (override to 0x171140 if you hit S3 wake issues).
-KSTUFF_ALIAS_RACE_COPY_SIZE ?= 0x2000
+# Accel fork: A53 command-1 copy window for the 14.xx alias race. Follow
+# EchoStretch upstream's conservative 0x171140 default (0712647: lower values
+# need per-firmware S3 stress; 0x80000 broke S3 wake on 14.42). The knob stays
+# overridable for the 0x2000 setting validated on 14.40 retail.
+KSTUFF_ALIAS_RACE_COPY_SIZE ?= 0x171140
 # Turbo build: skip post-race PTE/alias readback verification (worker reply
 # checks stay enforced). Default 0 = full verification.
 KSTUFF_SKIP_RACE_VERIFY ?= 0

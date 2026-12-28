@@ -49,10 +49,11 @@ resume timeouts/cancellation and shutdown quiescing itself.
    before `core_main` returns. This hides the first `IOCTL_START` coredump (~1.08 s) and the
    initial pre-read (~1.14 s) behind `core_main` teardown. Prewarm/prefetch are consumed once per
    boot and never reused after rest mode.
-3. **Smaller race copy window** (`KSTUFF_ALIAS_RACE_COPY_SIZE`, default `0x2000`, range
-   `0x2000..0x171140`): command-1 copy in the alias race only copies `0x2000` bytes (covers the
-   `0x4044` builder read) instead of Fenix's full `0x171140` image. Override to `0x171140` if you
-   hit S3 wake issues.
+3. **Race copy window override** (`KSTUFF_ALIAS_RACE_COPY_SIZE`, default `0x171140`, range
+   `0x2000..0x171140`): adopts upstream EchoStretch's conservative `0x171140` default (from
+   `0712647`: lower values need per-firmware S3 stress; `0x80000` broke S3 wake on 14.42). The
+   knob remains overridable for the `0x2000` setting validated on 14.40 retail (covers the
+   `0x4044` builder read).
 4. **Turbo build** (`KSTUFF_SKIP_RACE_VERIFY=0` stable / `=1` turbo): turbo skips the post-race
    PTE/alias readback verification (test, merged exec/dispatch, gate) and trusts the worker reply;
    it logs `(readback skipped)` for each skipped check. Worker reply checks stay enforced.
@@ -63,7 +64,7 @@ resume timeouts/cancellation and shutdown quiescing itself.
      game blocking `klog_printf`.
    - Emits `DIAG ALIAS phase=preflight-start/races-start/readback-done/invoke-start/worker-done`,
      `DIAG RACE spin_off=… max_ms=… copy=… consumed=… writes=…`,
-     `DIAG INSTALL result=… total_ms=…`, plus upstream's `DIAG A53 prewarm` and
+     `DIAG INSTALL result=… total_ms=…`, plus accel's `DIAG A53 prewarm` and
      `DIAG ALIAS prefetch read` lines.
 6. **macOS build fixes**: the `src/core/%.o` rule is placed before the generic `%.o` rule (GNU make
    3.81 picks the first matching pattern rule), and `ISAL_CFLAGS` adds `-nostdinc -isystem
