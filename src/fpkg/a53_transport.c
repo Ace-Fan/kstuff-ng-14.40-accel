@@ -372,6 +372,8 @@ static int find_mp4_device(void) {
 }
 
 static int initialize_mailbox(void) {
+    struct timespec mb_t0 = {0, 0}, mb_t1 = {0, 0};
+    (void)clock_gettime(CLOCK_MONOTONIC, &mb_t0);
     const char *path = "/dev/mp4/dump";
     uint64_t original_auth = swap_auth(SYSCORE_AUTH_ID);
     int result = -1;
@@ -559,6 +561,14 @@ out:
     if (fd >= 0)
         close(fd);
     swap_auth(original_auth);
+    (void)clock_gettime(CLOCK_MONOTONIC, &mb_t1);
+    {
+        const int64_t mb_ns = (int64_t)(mb_t1.tv_sec - mb_t0.tv_sec) * 1000000000LL
+                            + (int64_t)(mb_t1.tv_nsec - mb_t0.tv_nsec);
+        const uint64_t mb_ms = mb_ns > 0 ? (uint64_t)(mb_ns / 1000000LL) : 0;
+        klog_printf("kstuff-ng: DIAG MAILBOX done result=%d ms=%lu\n",
+                    result, (unsigned long)mb_ms);
+    }
     return result;
 }
 
@@ -2081,7 +2091,7 @@ static int coredump_task_layout_known(void) {
 }
 
 #ifndef FPKG_COREDUMP_IDLE_MS
-#define FPKG_COREDUMP_IDLE_MS 100U
+#define FPKG_COREDUMP_IDLE_MS 25U
 #endif
 
 /* FINISH zeroes the state, and a task still queued then would start a new
@@ -2411,8 +2421,14 @@ restore:
     return result;
 }
 
-int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
+int a53_transport_alias_race_1423_ex(uint64_t target_va, uint32_t command_no,
+                                     uint64_t copy_len) {
+    enum {
+        ALIAS_1423_RACE_COPY_MIN = 0x8000ULL,
+        ALIAS_1423_RACE_COPY_FULL = 0x171140ULL,
+    };
     const uint64_t race_started = alias_1423_now_ms();
+    const uint64_t last = copy_len ? copy_len : ALIAS_1423_RACE_COPY_FULL;
     struct msgbuf_mdsr_state state;
     uint8_t request[0x80];
     struct deci5s_cmd_hdr *header = (struct deci5s_cmd_hdr *)request;
@@ -2424,16 +2440,16 @@ int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
     uint64_t obs_offset, obs_size, obs_last;
     int result = -1;
     if (!g_initialized || target_va < 0x78004040ULL ||
-        target_va - 0x78004040ULL > 0xffffffffULL)
+        target_va - 0x78004040ULL > 0xffffffffULL ||
+        last < ALIAS_1423_RACE_COPY_MIN || last > ALIAS_1423_RACE_COPY_FULL)
         return -1;
     if (alias_1423_mdsr_state(&state) != 0)
         return -1;
-    /* Command 1 must give the host time to start spinning on 0x4044 before
-     * the command-2 response builder reads that word. Copy the loaded A53
-     * image (0x171140 bytes, landing in the safe gap at 0x88271140 instead
-     * of the old 0x8000-byte copy, which lost the race under load. */
+    /* Command 1 gives the host time to start spinning on 0x4044 before
+     * command 2's response builder reads it. Callers start at 0x20000
+     * (~162 ms / ~22k writes on 14.40) and escalate up to the full loaded
+     * A53 image (0x171140, ~1864 ms) on retry if a race misses under load. */
     const uint64_t offset = (0x88100000ULL - state.ds_va);
-    const uint64_t last = 0x171140ULL;
     scratch_offset = (A53_DMA_BASE_PA + 0x14000ULL) - state.ds_va;
     if (kernel_copyin(&scratch_offset, state.fields, 8) != 0 ||
         kernel_copyin(&ring_size, state.fields + 8, 8) != 0 ||
@@ -2453,8 +2469,8 @@ int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
     cmd2->common.total_size = sizeof(*cmd2);
     cmd2->common.type = SDBGP_GET_BACKTRACE;
     cmd2->common.command_no = command_no;
-    klog_printf("kstuff-ng: DIAG RACE start target=0x%lx cmd=0x%x\n",
-                target_va, command_no);
+    klog_printf("kstuff-ng: DIAG RACE start target=0x%lx cmd=0x%x copy=0x%lx\n",
+                target_va, command_no, (unsigned long)last);
     result = a53_transport_alias_send_1423(
         request, sizeof(request), 0x4044U,
         (uint32_t)(target_va - 0x78004040ULL), 8000U, 0, 0, NULL, NULL);
@@ -2465,10 +2481,14 @@ restore:
                              "MDSR state could not be restored; reboot required");
         return -1;
     }
-    klog_printf("kstuff-ng: DIAG RACE done target=0x%lx cmd=0x%x result=%d ms=%lu\n",
-                target_va, command_no, result,
+    klog_printf("kstuff-ng: DIAG RACE done target=0x%lx cmd=0x%x copy=0x%lx result=%d ms=%lu\n",
+                target_va, command_no, (unsigned long)last, result,
                 (unsigned long)(alias_1423_now_ms() - race_started));
     return result;
+}
+
+int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
+    return a53_transport_alias_race_1423_ex(target_va, command_no, 0);
 }
 
 int a53_transport_alias_invoke_worker_1423(

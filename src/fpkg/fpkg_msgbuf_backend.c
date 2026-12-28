@@ -233,6 +233,14 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
         return FPKG_PATCH_FAILURE;
     }
 
+    /* Start fast on attempt 1 (0x20000 = ~162 ms, ~22k writes on 14.40) and
+     * escalate to the full loaded A53 image (0x171140, ~1864 ms) on retries. */
+    static const uint64_t race_copy_lens[3] = {
+        0x20000ULL,
+        0x60000ULL,
+        0x171140ULL,
+    };
+
     if (l2_already_installed) {
         klog_printf("kstuff-ng: fpkg: alias-1423 L2 aliases already installed; skipping L2 races\n");
     } else {
@@ -247,15 +255,18 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
         uint64_t disp_desc_rb = 0;
         int exec_ok = 0, disp_ok = 0;
         for (unsigned attempt = 1; attempt <= 3 && !(exec_ok && disp_ok); attempt++) {
+            const uint64_t copy_len = race_copy_lens[attempt - 1];
             if (!exec_ok &&
-                a53_transport_alias_race_1423(ALIAS_1423_T_EXEC,
-                                              (uint32_t)ALIAS_1423_EXEC_DESC) != 0) {
+                a53_transport_alias_race_1423_ex(ALIAS_1423_T_EXEC,
+                                                 (uint32_t)ALIAS_1423_EXEC_DESC,
+                                                 copy_len) != 0) {
                 klog_printf("kstuff-ng: fpkg: [!] alias-1423 exec alias race failed\n");
                 return FPKG_PATCH_REBOOT_REQUIRED;
             }
             if (!disp_ok &&
-                a53_transport_alias_race_1423(ALIAS_1423_T_L2_DISP,
-                                              (uint32_t)ALIAS_1423_L2_DISP_DESC) != 0) {
+                a53_transport_alias_race_1423_ex(ALIAS_1423_T_L2_DISP,
+                                                 (uint32_t)ALIAS_1423_L2_DISP_DESC,
+                                                 copy_len) != 0) {
                 klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch alias race failed\n");
                 return FPKG_PATCH_REBOOT_REQUIRED;
             }
@@ -292,8 +303,10 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
         uint32_t gate[6] = {0};
         int ok = 0;
         for (unsigned attempt = 1; attempt <= 3 && !ok; attempt++) {
-            if (a53_transport_alias_race_1423(ALIAS_1423_T_GATE,
-                                              (uint32_t)ALIAS_1423_EXEC_VA) != 0) {
+            const uint64_t copy_len = race_copy_lens[attempt - 1];
+            if (a53_transport_alias_race_1423_ex(ALIAS_1423_T_GATE,
+                                                 (uint32_t)ALIAS_1423_EXEC_VA,
+                                                 copy_len) != 0) {
                 klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch gate race failed\n");
                 return FPKG_PATCH_REBOOT_REQUIRED;
             }

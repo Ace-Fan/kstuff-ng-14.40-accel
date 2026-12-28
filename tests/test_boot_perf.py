@@ -161,15 +161,22 @@ class BootPerfTests(unittest.TestCase):
 
     def test_a53_transport_monotonic_polling_and_reply_reuse(self) -> None:
         transport = (REPO_ROOT / "src/fpkg/a53_transport.c").read_text(encoding="utf-8")
-        self.assertIn("#define FPKG_COREDUMP_IDLE_MS 100U", transport)
+        backend = (REPO_ROOT / "src/fpkg/fpkg_msgbuf_backend.c").read_text(encoding="utf-8")
+        self.assertIn("#define FPKG_COREDUMP_IDLE_MS 25U", transport)
         self.assertIn("now_ms - idle_since_ms >= IDLE_MS", transport)
         self.assertIn("FAST_POLL_MS = 25", transport)
         self.assertIn("usleep(elapsed_ms < FAST_POLL_MS ? 200U : 1000U);", transport)
         self.assertIn("if (have_reply) {", transport)
-        self.assertIn("DIAG RACE done target=0x%lx cmd=0x%x result=%d ms=%lu", transport)
+        self.assertIn("DIAG MAILBOX done result=%d ms=%lu", transport)
+        self.assertIn("DIAG RACE done target=0x%lx cmd=0x%x copy=0x%lx result=%d ms=%lu", transport)
         self.assertIn("DIAG WORKER done result=0 polled=1 ms=%lu", transport)
+        self.assertIn("last < ALIAS_1423_RACE_COPY_MIN || last > ALIAS_1423_RACE_COPY_FULL", transport)
+        self.assertIn("0x20000ULL,", backend)
+        self.assertIn("0x60000ULL,", backend)
+        self.assertIn("0x171140ULL,", backend)
+        self.assertIn("a53_transport_alias_race_1423_ex(", backend)
         # race_started must be initialized before any goto restore;
-        race_idx = transport.index("int a53_transport_alias_race_1423(")
+        race_idx = transport.index("int a53_transport_alias_race_1423_ex(")
         race_body = transport[race_idx : transport.index("\nint a53_transport_alias_invoke_worker_1423(", race_idx)]
         self.assertLess(race_body.index("race_started = alias_1423_now_ms();"), race_body.index("goto restore;"))
 
