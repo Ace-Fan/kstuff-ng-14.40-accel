@@ -93,9 +93,13 @@ for this sync are in `dist/`:
 
 ## Status
 
-- `v106-accel` and `p2k-accel` were synced to their upstreams and built (stable/turbo, no
-  `__memcpy_chk`); previous hardware results for those lines remain in their own tags/releases.
-- `main` was re-synced to Fenix46 `v0.1.7` and both variants build cleanly; the accel layer is
-  the same one hardware-tested on 14.40 in the `v0.1.7-accel`…`v0.1.9-accel` tags, but this
-  combined 0.1.7 + accel build has **not yet been run on hardware**. Test stable first; previous
-  `v0.1.9-accel` binaries remain available at tag `v0.1.9-accel`.
+- `v106-accel` and `p2k-accel` were synced to their upstreams, built (stable/turbo, no
+  `__memcpy_chk`) and their stable builds were run on a retail 14.40 PS5 on 2026-12-29:
+  autoload 8/8 done, `kstuff.elf` resident, ≥60 s stable, `DIAG INSTALL result=0`
+  (`v106`: `total_ms=6553`; `p2k`: `total_ms=7980`, copy=0x171140).
+- `main` was re-synced to Fenix46 `v0.1.7`; both variants build cleanly. Hardware test on the
+  same 14.40 PS5 (2026-12-29, stable build): autoload 8/8 done, `kstuff.elf` resident and alive
+  ≥60 s, elfldr-hold released after 3439 ms (+500 ms), A53 prewarm rc=0 (1.32 s) + alias
+  prefetch rc=0, `DIAG INSTALL result=0 total_ms=10672`. Turbo and rest-mode wake were not
+  re-tested for this 0.1.7 + accel combination; previous `v0.1.9-accel` binaries remain at tag
+  `v0.1.9-accel`.
