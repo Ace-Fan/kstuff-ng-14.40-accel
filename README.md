@@ -51,7 +51,7 @@ make -j8 KSTUFF_P3_FILE_LOG=1 KSTUFF_SKIP_RACE_VERIFY=0 \
 # add KSTUFF_ALIAS_RACE_COPY_SIZE=0x2000
 ```
 
-Hardware status: the synced build compiles cleanly and contains no host `__memcpy_chk` import; hardware timings for this exact upstream-synced build are not recorded here yet. The previous pre-sync `p2k-accel-v1.06` release (install `6745 / 7350 / 7583 ms` cold/reloads, `6662 ms` on standby→wake, all readbacks `*_ok=1`) is tagged [`p2k-accel-v1.06`](https://github.com/Ace-Fan/kstuff-ng-14.40-accel/releases/tag/p2k-accel-v1.06).
+Hardware status: tested on a retail PS5 (14.40) on 2026-12-29. Stable build: autoload 8/8 completed, `kstuff.elf` resident, ftpsrv/web-file up, alive ≥60 s after install; `DIAG INSTALL result=0 total_ms=7980` (copy=0x171140, 3 alias races ≈1.88 s each). No host `__memcpy_chk` import. Turbo and rest-mode wake were not re-tested for this synced build. The previous pre-sync `p2k-accel-v1.06` release (install `6745 / 7350 / 7583 ms` cold/reloads, `6662 ms` on standby→wake, all readbacks `*_ok=1`) is tagged [`p2k-accel-v1.06`](https://github.com/Ace-Fan/kstuff-ng-14.40-accel/releases/tag/p2k-accel-v1.06).
 
 ## What it does
 
