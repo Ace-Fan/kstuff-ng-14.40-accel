@@ -118,41 +118,6 @@ static void p3_relay(const char* fmt, ...)
 #endif
 }
 
-/* Diagnostic bridge so FPKG timing lines can be relayed / written to kstuff_p3.log. */
-void kstuff_p3_log(const char* fmt, ...)
-{
-    char buf[256];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
-    if(n > 0)
-        p3_relay("%s", buf);
-}
-
-static void* p3_klog_thread(void* arg);
-#if KSTUFF_P3_FILE_LOG
-static void* p3_writer(void* arg);
-#endif
-
-static void p3_start_logging(void)
-{
-    static int started;
-    if(started)
-        return;
-    started = 1;
-#if KSTUFF_P3_FILE_LOG
-    pthread_t p3_writer_td;
-    int p3_writer_rc = pthread_create(&p3_writer_td, 0, p3_writer, 0);
-#else
-    int p3_writer_rc = -1;
-#endif
-    pthread_t p3_klog_td;
-    int p3_klog_rc = pthread_create(&p3_klog_td, 0, p3_klog_thread, 0);
-    p3_relay("kstuff-ng: DIAG P3 relay start (deny=%d noxo=%d file=%d writer=%d klog=%d)\n",
-             KSTUFF_FSELF_P3_DENY, KSTUFF_FSELF_P3_NOXO, KSTUFF_P3_FILE_LOG, p3_writer_rc, p3_klog_rc);
-}
-
 static void* p3_klog_thread(void* arg)
 {
     (void)arg;
@@ -232,6 +197,38 @@ static void* p3_writer(void* arg)
     return 0;
 }
 #endif
+
+/* Accel fork: start the P3 relay/writers at main() entry so FPKG install
+ * timing lines are captured instead of being dropped until the relay loop
+ * starts. Idempotent; safe to call once from main(). */
+static void p3_start_logging(void)
+{
+    static int started;
+    if(started)
+        return;
+    started = 1;
+    pthread_t td;
+#if KSTUFF_P3_FILE_LOG
+    int rc_w = pthread_create(&td, 0, p3_writer, 0);
+#else
+    int rc_w = -1;
+#endif
+    int rc_k = pthread_create(&td, 0, p3_klog_thread, 0);
+    p3_relay("kstuff-ng: DIAG P3 relay start (deny=%d noxo=%d file=%d writer=%d klog=%d)\n",
+             KSTUFF_FSELF_P3_DENY, KSTUFF_FSELF_P3_NOXO, KSTUFF_P3_FILE_LOG, rc_w, rc_k);
+}
+
+/* Diagnostic-only bridge so FPKG timing lines land in kstuff_p3.log. */
+void kstuff_p3_log(const char* fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if(n > 0)
+        p3_relay("%s", buf);
+}
 
 #define DIAG_PRINTF p3_relay
 

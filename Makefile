@@ -13,10 +13,13 @@ CFLAGS += -MMD -MP
 # Unified build: embeds both TF (<=13.60) and no-TF (>=14.00) KELF blobs and selects
 # the trap, FPKG, FSELF, and userland paths at runtime based on firmware version.
 FPKG_RESUME_TIMEOUT_US ?= 60000000
-# Alias-L2 race speed knob: command-1 copy window in bytes. 0x2000 covers
-# the 0x4044 builder read and cuts each race event from ~2.9 s to ~1.0 s.
-ALIAS_RACE_COPY_SIZE ?= 0x2000
-# Skip the post-race merged readback (turbo variant).
+# A53 command-1 copy window for the 14.xx alias race. Upstream #108's safe
+# default is 0x171140; this accel fork defaults to 0x2000, which was validated
+# on 14.40 retail (cold boot, reloads, standby -> wake). Set it back to
+# 0x171140 (or 0xC0000) if you hit S3 wake issues, e.g. on 14.42.
+KSTUFF_ALIAS_RACE_COPY_SIZE ?= 0x2000
+# Turbo build: skip the post-race merged PTE readback (worker readback and
+# reply checks stay enforced). Default 0 = full verification.
 KSTUFF_SKIP_RACE_VERIFY ?= 0
 KSTUFF_OBS ?= 0
 KSTUFF_RIK_PROBE ?= 0
@@ -30,8 +33,8 @@ KSTUFF_KLOGK ?= 1
 # 14.xx diagnostic file logger (/data/kstuff_p3.log); off by default to avoid unbounded SSD writes
 KSTUFF_P3_FILE_LOG ?= 0
 KSTUFF_FSELF_P3_NOXO ?= 1
-CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_P3_FILE_LOG=$(KSTUFF_P3_FILE_LOG) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE) -DALIAS_RACE_COPY_SIZE=$(ALIAS_RACE_COPY_SIZE) -DKSTUFF_SKIP_RACE_VERIFY=$(KSTUFF_SKIP_RACE_VERIFY)
-CPPFLAGS += -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW)
+CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_P3_FILE_LOG=$(KSTUFF_P3_FILE_LOG) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE)
+CPPFLAGS += -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW) -DKSTUFF_ALIAS_RACE_COPY_SIZE=$(KSTUFF_ALIAS_RACE_COPY_SIZE) -DKSTUFF_SKIP_RACE_VERIFY=$(KSTUFF_SKIP_RACE_VERIFY)
 
 ifneq ($(KSTUFF_OBS),0)
 ifneq ($(KSTUFF_OBS),1)
@@ -56,8 +59,8 @@ FORCE:
 
 $(BUILD_CONFIG): FORCE
 	@set -e; tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
-	printf 'PS5_PAYLOAD_SDK=%s\nKSTUFF_OBS=%s\nKSTUFF_KLOGK=%s\nKSTUFF_P3_FILE_LOG=%s\nKSTUFF_FSELF_P3_DENY=%s\nKSTUFF_FSELF_P3_NOXO=%s\nKSTUFF_RIK_PROBE=%s\nKSTUFF_DIAG_SKIP_SHELLCORE=%s\nKSTUFF_DIAG_SLOW=%s\nFPKG_RESUME_TIMEOUT_US=%s\nCFLAGS=%s\nCPPFLAGS=%s\nUELF_OPT=%s\nUELF_ARCH=%s\n' \
-		"$(PS5_PAYLOAD_SDK)" "$(KSTUFF_OBS)" "$(KSTUFF_KLOGK)" "$(KSTUFF_P3_FILE_LOG)" "$(KSTUFF_FSELF_P3_DENY)" "$(KSTUFF_FSELF_P3_NOXO)" "$(KSTUFF_RIK_PROBE)" "$(KSTUFF_DIAG_SKIP_SHELLCORE)" "$(KSTUFF_DIAG_SLOW)" "$(FPKG_RESUME_TIMEOUT_US)" "$(CFLAGS)" "$(CPPFLAGS)" "$(UELF_OPT)" "$(UELF_ARCH)" > "$$tmp"; \
+	printf 'PS5_PAYLOAD_SDK=%s\nKSTUFF_OBS=%s\nKSTUFF_KLOGK=%s\nKSTUFF_P3_FILE_LOG=%s\nKSTUFF_FSELF_P3_DENY=%s\nKSTUFF_FSELF_P3_NOXO=%s\nKSTUFF_RIK_PROBE=%s\nKSTUFF_DIAG_SKIP_SHELLCORE=%s\nKSTUFF_DIAG_SLOW=%s\nFPKG_RESUME_TIMEOUT_US=%s\nKSTUFF_ALIAS_RACE_COPY_SIZE=%s\nKSTUFF_SKIP_RACE_VERIFY=%s\nCFLAGS=%s\nCPPFLAGS=%s\nUELF_OPT=%s\nUELF_ARCH=%s\n' \
+		"$(PS5_PAYLOAD_SDK)" "$(KSTUFF_OBS)" "$(KSTUFF_KLOGK)" "$(KSTUFF_P3_FILE_LOG)" "$(KSTUFF_FSELF_P3_DENY)" "$(KSTUFF_FSELF_P3_NOXO)" "$(KSTUFF_RIK_PROBE)" "$(KSTUFF_DIAG_SKIP_SHELLCORE)" "$(KSTUFF_DIAG_SLOW)" "$(FPKG_RESUME_TIMEOUT_US)" "$(KSTUFF_ALIAS_RACE_COPY_SIZE)" "$(KSTUFF_SKIP_RACE_VERIFY)" "$(CFLAGS)" "$(CPPFLAGS)" "$(UELF_OPT)" "$(UELF_ARCH)" > "$$tmp"; \
 	if ! cmp -s "$$tmp" "$@"; then mv -f "$$tmp" "$@"; fi
  
 SRC := $(shell find src -name '*.c' -not -path 'src/uelf/*')
@@ -78,6 +81,8 @@ FPKG_ALIAS_OBJ := $(FPKG_BUILD)/fpkg_alias_embed.o
 YASM   ?= yasm
 NASM   ?= nasm
 HOSTCC ?= gcc
+# Linker driver for the bare KELF blobs; on macOS the host gcc/clang cannot
+# link x86_64 ELF, so pass e.g. "clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld".
 KELF_LD ?= $(HOSTCC)
 HOSTAR    ?= ar
 HOSTSTRIP ?= strip
@@ -107,10 +112,8 @@ CORE_CFLAGS := $(CFLAGS) -O0 -fno-stack-protector -ffunction-sections -fdata-sec
 # CORE_CFLAGS (-O0), not the default -Os.
 src/core/%.o: src/core/%.c $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CORE_CFLAGS) -Wno-unused-function -Wno-unused-variable -Wno-parentheses -Wno-format -Wno-string-plus-int -c -o $@ $<
-
 %.o: %.c $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
-
 src/structs.inc: src/structs-ps5.inc
 	cp $< $@
 

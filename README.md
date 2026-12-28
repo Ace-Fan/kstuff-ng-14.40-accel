@@ -26,42 +26,30 @@
 **[kstuff-ng](https://github.com/EchoStretch/kstuff-ng)** is the next-generation PlayStation 5 kstuff payload, built on **[sleirsgoevy's original kstuff](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb)** in the `bd-jb` branch of `ps4jb-payloads`. See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for published builds and release notes.
 
 > [!NOTE]
-> **Accel fork build (p2k base + upstream v1.06)** — see [p2k accel fork: faster 14.xx FPKG load](#p2k-accel-fork-faster-14xx-fpkg-load) below. This branch (`accel`) is [Pharaoh2k/kstuff-ng-p2k](https://github.com/Pharaoh2k/kstuff-ng-p2k) `main` (`4908ab0`, which already merges upstream v1.06 and later upstream fixes) with only the 14.xx alias-L2 FPKG install path accelerated (about 6.7–7.6 s on 14.40). The unified 13.60/14.xx build, FSELF paths, rest-mode handling and FPKG resume path are unchanged from the p2k base.
+> **Accel fork build (`p2k-accel`)** — see [p2k accel fork: faster 14.20–14.42 FPKG load](#p2k-accel-fork-faster-14201442-fpkg-load) below. This branch tracks **[Pharaoh2k/kstuff-ng-p2k](https://github.com/Pharaoh2k/kstuff-ng-p2k) `main`** and layers a few accel-only knobs and diagnostics on top of upstream's 14.xx FPKG perf series.
 
-## p2k accel fork: faster 14.xx FPKG load
+## p2k accel fork: faster 14.20–14.42 FPKG load
 
-This branch (`accel`) starts from `Pharaoh2k/kstuff-ng-p2k` `main` (`4908ab0`) and applies the same acceleration to the 14.xx alias-L2 FPKG install path that the `v106-accel` branch applies to upstream v1.06. The p2k base already carries upstream v1.06 plus unified TF/no-TF build, FSELF watchpoint/decryption fixes and FPKG resume fixes; the accel commit only touches `src/fpkg/a53_transport.c`, `src/fpkg/fpkg_msgbuf_backend.c`, `src/fpkg/fpkg_manager.c`, `src/main.c` and the `Makefile`.
+This branch (`accel`) is `Pharaoh2k/kstuff-ng-p2k` `main` (synced to `7a707b8` / v1.06.2, which merges upstream EchoStretch `60a5937` and its 14.xx FPKG perf series: stock alias window reuse, polled race/worker replies, merged exec+dispatch PTE readback, dropped redundant test race, trimmed readback windows, configurable race copy size) plus a small accel layer:
 
-What changed:
+1. **`KSTUFF_ALIAS_RACE_COPY_SIZE` default `0x2000`** (upstream default `0x171140`). Validated on 14.40 retail; override back to `0x171140` (or `0xC0000`) if you hit S3 wake issues, e.g. on 14.42.
+2. **Turbo build** (`KSTUFF_SKIP_RACE_VERIFY=1`, default `0`): skips the post-race merged PTE readback and gate readback. The worker's own record readback, dispatch-window restore readback and the nonce/marker/status/index/verified/publications reply checks stay enforced.
+3. **Timing log** (diagnostic only, `KSTUFF_P3_FILE_LOG=1` for the file side): P3 file/klog writers start at `main()` entry and the install path emits `DIAG ALIAS phase=...`, `DIAG RACE spin_off=... copy=... consumed=... consumed_ms=...` and `DIAG INSTALL result=... total_ms=...` into `/data/kstuff_p3.log`.
+4. **Host build fixes**: macOS clang/lld (`KELF_LD`, pattern-rule order) and ISA-L crypto compiled against the SDK headers (`-nostdinc`), so the embedded userland has no host libc imports such as `__memcpy_chk`.
 
-1. **Race spin exits early.** After the coredump event becomes readable, the builder word is kept overwritten for `ALIAS_RACE_GRACE_MS` (default 10 ms) and the race stops instead of spinning the full 8000 ms window. Each race logs `end=grace`, `events=1`.
-2. **`ALIAS_RACE_COPY_SIZE` (default `0x2000`).** Command-1 copies only the region covering the `0x4044` read instead of `0x171140` bytes; on the p2k base this is ~1.0 s per race with `consumed_ms` 8–11 and ~850–1360 builder writes.
-3. **Merged pre-flight read + merged readback.** L1[1], L2[0x1C0/0x1C8/0x1C9] and the GET_BACKTRACE / GET_MMU dispatch window are read in one A53 roundtrip; the 4 races (exec → disp → test → gate) run back to back and are verified by one merged `0x1C478`-byte readback with up to 3 retries. The p2k race reply poll and cacheable gate alias are kept intact.
-4. **Turbo asset** (`KSTUFF_SKIP_RACE_VERIFY=1`, default `0`): skips that merged readback. The worker's own write-readback of the 4 FPKG records, its dispatch-window restore readback and the nonce/marker/status/index/verified/publications reply check are still enforced.
-5. **Timing log** (diagnostic only, built with `KSTUFF_P3_FILE_LOG=1`): P3 relay/writers start at `main()` entry and the install path emits `DIAG ALIAS phase=...`, `DIAG RACE spin_off=...` and `DIAG INSTALL result=... total_ms=...` into `/data/kstuff_p3.log`.
-6. **Host build fixes**: macOS clang/lld (`KELF_LD`, pattern-rule order) and ISA-L crypto compiled against the SDK headers (`-nostdinc`), so the embedded userland has no host libc imports such as `__memcpy_chk`.
+Build:
 
-Measured on 14.40 retail (p2k accel stable, `KSTUFF_FLAGS` defaults + `KSTUFF_P3_FILE_LOG=1`; autoload 8/8, no freeze, no rollback):
-
-| Phase | cold boot / repeat load | standby → wake |
-|---|---|---|
-| 4 × race (`consumed_ms` 8–11, `event_ms` 1010–1017) | ~4.05 s | ~4.06 s |
-| Merged readback (`test_ok=exec_ok=disp_ok=gate_ok=1`) | ~1.30 s | ~1.30 s |
-| Worker invocation | ~1.06 s | ~1.05 s |
-| **`DIAG INSTALL result=0 total_ms`** | **6745 / 7350 / 7583 ms** | **6662 ms** |
-
-Hardware status:
-
-- **stable**: verified on 14.40 retail — cold boot and reloads (8/8 autoload, install 6745–7583 ms, readback all `*_ok=1`, 0 retries) and standby→wake re-install (6662 ms, all `*_ok=1`). On wake, a one-off system problem notification was observed once before the re-install log; after dismissing it games launched normally. The kstuff chain itself logged no GP/retry/deny.
-- **turbo**: built from the same source with `KSTUFF_SKIP_RACE_VERIFY=1`. Not hardware-tested on the p2k base yet; on the v1.06 accel branch the same turbo configuration passed cold boot and standby→wake.
-
-Build flags used for both assets (prefix `make` with `KSTUFF_SKIP_RACE_VERIFY=0` for stable and `=1` for turbo, plus `KSTUFF_P3_FILE_LOG=1`):
-
-```text
-HOSTCC="clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld" \
-KELF_LD="clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -Wl,-z,notext" \
-HOSTAR=llvm-ar HOSTSTRIP=llvm-strip HOSTOBJCOPY=llvm-objcopy
+```sh
+source tools/env.sh
+make -j8 KSTUFF_P3_FILE_LOG=1 KSTUFF_SKIP_RACE_VERIFY=0 \
+  HOSTCC="clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld" \
+  KELF_LD="clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -Wl,-z,notext" \
+  HOSTAR=llvm-ar HOSTSTRIP=llvm-strip HOSTOBJCOPY=llvm-objcopy
+# turbo: same command with KSTUFF_SKIP_RACE_VERIFY=1
+# conservative race copy window: add KSTUFF_ALIAS_RACE_COPY_SIZE=0x171140
 ```
+
+Hardware status: the synced build compiles cleanly and contains no host `__memcpy_chk` import; hardware timings for this exact upstream-synced build are not recorded here yet. The previous pre-sync `p2k-accel-v1.06` release (install `6745 / 7350 / 7583 ms` cold/reloads, `6662 ms` on standby→wake, all readbacks `*_ok=1`) is tagged [`p2k-accel-v1.06`](https://github.com/Ace-Fan/kstuff-ng-14.40-accel/releases/tag/p2k-accel-v1.06).
 
 ## What it does
 
