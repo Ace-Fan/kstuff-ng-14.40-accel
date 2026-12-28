@@ -1839,9 +1839,10 @@ static int scan_and_patch_shellcore_text(
 }
 
 #if KSTUFF_DLC_DIAG
-#define SHELLCORE_DLC_DIAG_MAP_SIZE 0x2000
-#define SHELLCORE_DLC_DIAG_CODE_SIZE 0x1000
-#define SHELLCORE_DLC_DIAG_DATA_OFFSET 0x1000
+/* PS5 user mappings are 16 KiB pages; keep code and data in separate mappings
+ * so mprotect(RX) on the code page cannot remove write access from the slots. */
+#define SHELLCORE_DLC_DIAG_CODE_MAP_SIZE 0x4000
+#define SHELLCORE_DLC_DIAG_DATA_MAP_SIZE 0x4000
 #define DLC_DIAG_DISPATCH_OFFSET 0x17a0ull
 #define DLC_DIAG_MOUNT_OFFSET 0x8040f0ull
 #define DLC_DIAG_PKG_OFFSET 0x822d60ull
@@ -1878,8 +1879,8 @@ static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
 
     const size_t blob_size = (size_t)((uintptr_t)dlc_diag_blob_end
                                     - (uintptr_t)dlc_diag_blob_start);
-    static unsigned char prepared_blob[SHELLCORE_DLC_DIAG_MAP_SIZE];
-    if(blob_size == 0 || blob_size > SHELLCORE_DLC_DIAG_CODE_SIZE)
+    static unsigned char prepared_blob[SHELLCORE_DLC_DIAG_CODE_MAP_SIZE];
+    if(blob_size == 0 || blob_size > SHELLCORE_DLC_DIAG_CODE_MAP_SIZE)
         return 0;
 
     const uint64_t dispatch_site = shellcore_base + DLC_DIAG_DISPATCH_OFFSET;
@@ -1939,7 +1940,7 @@ static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
     for(int attempt = 0; attempt < 25; attempt++)
     {
         wrapper_base = remote_syscall(
-            pid, SYS_mmap, 0, SHELLCORE_DLC_DIAG_MAP_SIZE,
+            pid, SYS_mmap, 0, SHELLCORE_DLC_DIAG_CODE_MAP_SIZE,
             PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
             (uint64_t)-1, 0);
         if(wrapper_base >= 0x10000 && wrapper_base < 0x0000800000000000ull)
@@ -1949,13 +1950,39 @@ static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
     if(wrapper_base < 0x10000 || wrapper_base >= 0x0000800000000000ull)
         return shellcore_fpkg_fail("dlc diag: wrapper mmap failed");
     if(remote_syscall(pid, SYS_mlock, wrapper_base,
-                      SHELLCORE_DLC_DIAG_MAP_SIZE, 0, 0, 0, 0))
+                      SHELLCORE_DLC_DIAG_CODE_MAP_SIZE, 0, 0, 0, 0))
     {
         remote_syscall(pid, SYS_munmap, wrapper_base,
-                       SHELLCORE_DLC_DIAG_MAP_SIZE, 0, 0, 0, 0);
+                       SHELLCORE_DLC_DIAG_CODE_MAP_SIZE, 0, 0, 0, 0);
         return shellcore_fpkg_fail("dlc diag: wrapper mlock failed");
     }
-    const uint64_t data_base = wrapper_base + SHELLCORE_DLC_DIAG_DATA_OFFSET;
+    uint64_t data_base = 0;
+    for(int attempt = 0; attempt < 25; attempt++)
+    {
+        data_base = remote_syscall(
+            pid, SYS_mmap, 0, SHELLCORE_DLC_DIAG_DATA_MAP_SIZE,
+            PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+            (uint64_t)-1, 0);
+        if(data_base >= 0x10000 && data_base < 0x0000800000000000ull)
+            break;
+        usleep(20000);
+    }
+    if(data_base < 0x10000 || data_base >= 0x0000800000000000ull
+    || data_base == wrapper_base)
+    {
+        remote_syscall(pid, SYS_munmap, wrapper_base,
+                       SHELLCORE_DLC_DIAG_CODE_MAP_SIZE, 0, 0, 0, 0);
+        return shellcore_fpkg_fail("dlc diag: data mmap failed");
+    }
+    if(remote_syscall(pid, SYS_mlock, data_base,
+                      SHELLCORE_DLC_DIAG_DATA_MAP_SIZE, 0, 0, 0, 0))
+    {
+        remote_syscall(pid, SYS_munmap, data_base,
+                       SHELLCORE_DLC_DIAG_DATA_MAP_SIZE, 0, 0, 0, 0);
+        remote_syscall(pid, SYS_munmap, wrapper_base,
+                       SHELLCORE_DLC_DIAG_CODE_MAP_SIZE, 0, 0, 0, 0);
+        return shellcore_fpkg_fail("dlc diag: data mlock failed");
+    }
     if(replace_shellcore_blob_u64(prepared_blob, blob_size,
                                   dispatch_counter_placeholder,
                                   data_base + 0x00, 1)
@@ -1975,24 +2002,30 @@ static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
                                   pkg_slots_placeholder,
                                   data_base + 0x820, 1))
     {
+        remote_syscall(pid, SYS_munmap, data_base,
+                       SHELLCORE_DLC_DIAG_DATA_MAP_SIZE, 0, 0, 0, 0);
         remote_syscall(pid, SYS_munmap, wrapper_base,
-                       SHELLCORE_DLC_DIAG_MAP_SIZE, 0, 0, 0, 0);
+                       SHELLCORE_DLC_DIAG_CODE_MAP_SIZE, 0, 0, 0, 0);
         return shellcore_fpkg_fail("dlc diag: wrapper data patch failed");
     }
     if(phys_copyin(wrapper_base, prepared_blob, blob_size, dmap, cr3)
     || verify_shellcore_blob(wrapper_base, prepared_blob, blob_size,
                              dmap, cr3))
     {
+        remote_syscall(pid, SYS_munmap, data_base,
+                       SHELLCORE_DLC_DIAG_DATA_MAP_SIZE, 0, 0, 0, 0);
         remote_syscall(pid, SYS_munmap, wrapper_base,
-                       SHELLCORE_DLC_DIAG_MAP_SIZE, 0, 0, 0, 0);
+                       SHELLCORE_DLC_DIAG_CODE_MAP_SIZE, 0, 0, 0, 0);
         return shellcore_fpkg_fail("dlc diag: wrapper write verification failed");
     }
     if(remote_syscall(pid, SYS_mprotect, wrapper_base,
-                      SHELLCORE_DLC_DIAG_CODE_SIZE,
+                      SHELLCORE_DLC_DIAG_CODE_MAP_SIZE,
                       PROT_READ | PROT_EXEC, 0, 0, 0))
     {
+        remote_syscall(pid, SYS_munmap, data_base,
+                       SHELLCORE_DLC_DIAG_DATA_MAP_SIZE, 0, 0, 0, 0);
         remote_syscall(pid, SYS_munmap, wrapper_base,
-                       SHELLCORE_DLC_DIAG_MAP_SIZE, 0, 0, 0, 0);
+                       SHELLCORE_DLC_DIAG_CODE_MAP_SIZE, 0, 0, 0, 0);
         return shellcore_fpkg_fail("dlc diag: wrapper mprotect failed");
     }
 
@@ -2029,11 +2062,12 @@ static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
     || phys_copyin(pkg_site, pkg_patch, sizeof(pkg_patch), dmap, cr3))
         return shellcore_fpkg_fail("dlc diag: hook patch failed");
     klog_printf("kstuff-ng: dlc diag hooks installed "
-                "disp=+0x%lx mount=+0x%lx pkg=+0x%lx wrapper=0x%lx\n",
+                "disp=+0x%lx mount=+0x%lx pkg=+0x%lx wrapper=0x%lx data=0x%lx\n",
                 (unsigned long)DLC_DIAG_DISPATCH_OFFSET,
                 (unsigned long)DLC_DIAG_MOUNT_OFFSET,
                 (unsigned long)DLC_DIAG_PKG_OFFSET,
-                (unsigned long)wrapper_base);
+                (unsigned long)wrapper_base,
+                (unsigned long)data_base);
     return 0;
 
 unsupported:
