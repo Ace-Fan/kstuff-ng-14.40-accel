@@ -389,6 +389,15 @@ enum {
     MP4_TASK_CONTEXT_OFF = 0x6f8,
 };
 
+/* 14.42 hit compatibility issues with 25 ms coredump idle waits (1707259),
+ * and 14.40 failed 2/2 worker invocations when MP4 fast-notify bit 0x10
+ * bypassed kevent in initialize_mailbox(). Keep initialize_mailbox() on stock
+ * kevent everywhere, and gate fast idle/reply-poll tuning to 14.00-14.40. */
+static int mp4_fast_path_allowed(void) {
+    const uint32_t fw = kernel_get_fw_version() >> 16;
+    return fw >= 0x1400U && fw <= 0x1440U;
+}
+
 static int initialize_mailbox(void) {
     struct timespec mb_t0 = {0, 0}, mb_t1 = {0, 0};
     (void)clock_gettime(CLOCK_MONOTONIC, &mb_t0);
@@ -2108,12 +2117,18 @@ static int coredump_task_layout_known(void) {
 #ifndef FPKG_COREDUMP_IDLE_MS
 #define FPKG_COREDUMP_IDLE_MS 100U
 #endif
+#ifndef FPKG_COREDUMP_IDLE_FAST_MS
+#define FPKG_COREDUMP_IDLE_FAST_MS 10U
+#endif
 
 /* FINISH zeroes the state, and a task still queued then would start a new
  * coredump, so require the queue to stay empty for a true monotonic window. */
 static int wait_coredump_task_idle(void) {
-    enum { IDLE_MS = FPKG_COREDUMP_IDLE_MS, MAX_MS = 2000 };
-    const uint64_t idle_ns = (uint64_t)IDLE_MS * 1000000ULL;
+    enum { MAX_MS = 2000 };
+    const int fast_idle = mp4_fast_path_allowed();
+    const int idle_ms = (int)(fast_idle ? FPKG_COREDUMP_IDLE_FAST_MS
+                                        : FPKG_COREDUMP_IDLE_MS);
+    const uint64_t idle_ns = (uint64_t)idle_ms * 1000000ULL;
     const uint64_t max_ns = (uint64_t)MAX_MS * 1000000ULL;
     const uint64_t start_ns = alias_1423_now_ns();
     const int have_clock = start_ns != 0;
@@ -2135,7 +2150,7 @@ static int wait_coredump_task_idle(void) {
             } else if (now_ns >= idle_since_ns && now_ns - idle_since_ns >= idle_ns) {
                 return 0;
             }
-        } else if (++idle_ticks >= IDLE_MS) {
+        } else if (++idle_ticks >= idle_ms) {
             return 0;
         }
         if (have_clock && now_ns >= start_ns && now_ns - start_ns >= max_ns)
@@ -2161,7 +2176,8 @@ _Static_assert(0x58U + sizeof(struct fpkg_bootstrap_deci_result) ==
 static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
                                  uint64_t worker_nonce,
                                  struct fpkg_bootstrap_worker_result *worker_out) {
-    enum { MAX_MS = 15000, INVALID_WORKER_IDLE_MS = 500 };
+    enum { MAX_MS = 15000, INVALID_WORKER_IDLE_MS = 500, FAST_POLL_MS = 25 };
+    const int fast_poll_reply = mp4_fast_path_allowed();
     const uint64_t start_ms = alias_1423_now_ms();
     const int have_clock = start_ms != 0;
     uint64_t bad_idle_since_ms = 0;
@@ -2233,6 +2249,18 @@ static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
         }
         if (elapsed_ms >= MAX_MS) {
             (void)kread32_checked(g_mp4sc + MP4_TASK_PENDING_OFF, &last_pending);
+            if (worker_nonce) {
+                uint32_t st = 0, fl = 0, seq = 0, cmd = 0;
+                (void)kread32_checked(g_mp4sc + MP4_STATE_OFF, &st);
+                (void)kread32_checked(g_mp4sc + MP4_FLAGS_OFF, &fl);
+                (void)kread32_checked(g_mp4sc + 0x160, &seq);
+                (void)kread32_checked(g_mp4sc + 0x164, &cmd);
+                klog_printf("kstuff-ng: DIAG WORKERFAIL st=0x%x fl=0x%x p=0x%x seq=0x%x cmd=0x%x r0=%02x%02x%02x%02x r8=%02x%02x%02x%02x r60=%02x%02x%02x%02x\n",
+                            st, fl, last_pending, seq, cmd,
+                            hdr[0], hdr[1], hdr[2], hdr[3],
+                            hdr[8], hdr[9], hdr[10], hdr[11],
+                            hdr[0x60], hdr[0x61], hdr[0x62], hdr[0x63]);
+            }
             set_alias_error(
                 "%s timeout m=0x%x psz=0x%x p=0x%x ms=%lu",
                 worker_nonce ? "worker" : "read",
@@ -2240,7 +2268,7 @@ static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
                 (unsigned long)elapsed_ms);
             return -1;
         }
-        usleep(1000U);
+        usleep((fast_poll_reply && elapsed_ms < FAST_POLL_MS) ? 200U : 1000U);
     }
 }
 

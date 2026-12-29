@@ -997,30 +997,31 @@ static int wait_for_appswap_a53mm_idle(struct power_monitor_state *monitor)
 {
     enum {
         APPSWAP_TRACK_MAX = 32U,
-        APPSWAP_IDLE_POLLS_INITIAL = 15U,
-        APPSWAP_IDLE_POLLS_AFTER_ACTIVE = 20U,
+        APPSWAP_IDLE_POLLS_INITIAL = 5U,
+        APPSWAP_IDLE_POLLS_AFTER_ACTIVE = 12U,
         /* The ShellCore gate gives up after 60 s and a 14.23 alias-L2
          * install takes about 21 s, so leave room for both. */
         APPSWAP_MAX_WAIT_POLLS = 250U,
         /* Used when no worker thread was found (unknown thread layout). */
         APPSWAP_BLIND_WAIT_POLLS = 100U,
-        /* 14.40/14.42: do not release forceResumeAllApps while APPSWAP/A53MM
+        /* 14.42: do not release forceResumeAllApps while APPSWAP/A53MM
          * restore may still be running. A premature release was followed by
          * A53 ZCN errors and a wedged storage stack on 14.42. Keep a longer
          * quiet window and a minimum hold (100 ms poll tick), while capping
          * max wait at 30 s so APPSWAP wait + A53 reinstall fit inside the
-         * 60 s ShellCore gate timeout. */
+         * 60 s ShellCore gate timeout. 14.00-14.40 use a 0.5s/1.2s quiet
+         * window (hardware-verified on 14.40, saving ~3.5-4.5 s per wake). */
         APPSWAP_SLOW_QUIET_POLLS = 50U,
         APPSWAP_SLOW_MIN_HOLD_POLLS = 150U,
         APPSWAP_SLOW_MAX_WAIT_POLLS = 300U,
     };
     const uint32_t fw = kernel_get_fw_version() >> 16;
-    const int slow_wake = fw == 0x1440U || fw == 0x1442U;
+    const int slow_wake = fw == 0x1442U;
     const unsigned initial_polls = slow_wake ? APPSWAP_SLOW_QUIET_POLLS
                                              : APPSWAP_IDLE_POLLS_INITIAL;
     const unsigned after_active_polls = slow_wake ? APPSWAP_SLOW_QUIET_POLLS
                                                   : APPSWAP_IDLE_POLLS_AFTER_ACTIVE;
-    const unsigned min_hold_polls = (fw == 0x1442U) ? APPSWAP_SLOW_MIN_HOLD_POLLS : 0U;
+    const unsigned min_hold_polls = slow_wake ? APPSWAP_SLOW_MIN_HOLD_POLLS : 0U;
     const unsigned max_wait_polls = slow_wake ? APPSWAP_SLOW_MAX_WAIT_POLLS
                                               : APPSWAP_MAX_WAIT_POLLS;
     struct appswap_thread_sample threads[APPSWAP_TRACK_MAX];
