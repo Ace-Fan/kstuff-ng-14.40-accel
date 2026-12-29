@@ -309,13 +309,59 @@ class FirmwareTablesTests(unittest.TestCase):
         self.assertLessEqual(scopes, 8)
         self.assertIn("SHARED_FPKG_SCOPE_SLOTS * 7 * sizeof(uint64_t)", shared)
 
+        pa_mask = (1 << 55) - 1
+        disarming = 1 << 55
+        ref_shift = 56
+        ref_mask = 0xFF << ref_shift
+        self.assertEqual(pa_mask & disarming, 0)
+        self.assertEqual(pa_mask & ref_mask, 0)
+        self.assertEqual(disarming & ref_mask, 0)
+        self.assertEqual(pa_mask | disarming | ref_mask, (1 << 64) - 1)
+        self.assertIn("#define FPKG_P2_CLEANUP_PA_MASK      ((1ull << 55) - 1)", shared)
+        self.assertIn("#define FPKG_P2_CLEANUP_PA_DISARMING (1ull << 55)", shared)
+        self.assertIn("#define FPKG_P2_CLEANUP_PA_REF_SHIFT 56", shared)
+        self.assertIn("uint64_t idx_parked_waiters;", shared)
+        self.assertIn("uint64_t cleanup_contested_restores;", shared)
+        self.assertIn("uint64_t cleanup_rearm_race;", shared)
+
+        makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("KSTUFF_P2_CLEANUP_MOUNT_ARM ?= 0", makefile)
+        self.assertIn("-DKSTUFF_P2_CLEANUP_MOUNT_ARM=$(KSTUFF_P2_CLEANUP_MOUNT_ARM)", makefile)
+
         uelf_main = (REPO_ROOT / "src/uelf/main.c").read_text(encoding="utf-8")
-        self.assertIn("(regs[i] & ~KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK) == KSTUFF_CLEANUP_MTX_POISON", uelf_main)
+        self.assertIn(
+            "(regs[i] & ~(KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK | 0x7ull)) == KSTUFF_CLEANUP_MTX_POISON",
+            uelf_main,
+        )
 
         fpkg_c = (REPO_ROOT / "src/uelf/fpkg.c").read_text(encoding="utf-8")
         self.assertIn("while((old & ~0x7ull) == poison)", fpkg_c)
         self.assertIn("fpkg_p2_rearm_cleanup();", fpkg_c)
+        self.assertIn("#if KSTUFF_P2_CLEANUP_MOUNT_ARM", fpkg_c)
         self.assertIn("fpkg_p2_arm_cleanup_ctx(scope, ctx, td, 1);", fpkg_c)
+        self.assertNotIn("FPKG_P2_IDX_PARKED", fpkg_c)
+        self.assertIn("shared_area.gp_probe.idx_parked_waiters", fpkg_c)
+        self.assertIn("fpkg_p2_cleanup_acquire_pa(scope)", fpkg_c)
+        gp_start = fpkg_c.index("int fpkg_p2_handle_cleanup_gp(")
+        gp_body = fpkg_c[gp_start : fpkg_c.index("\n/* Undoes ", gp_start)]
+        self.assertLess(
+            gp_body.index("fpkg_p2_cleanup_release_pa(scope);"),
+            gp_body.index("fpkg_p2_disarm_cleanup_slot(scope);"),
+        )
+
+        main_c = (REPO_ROOT / "src/main.c").read_text(encoding="utf-8")
+        self.assertIn(
+            "(owner & ~KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK) == KSTUFF_CLEANUP_MTX_POISON",
+            main_c,
+        )
+        self.assertIn("DIAG P2 cfg mount_arm=%d", main_c)
+        self.assertNotIn("status_copyout(cctx + 0x188", main_c)
+        self.assertIn("rearm_race=%lu", main_c)
+        self.assertIn("parked_reattach=%lu", main_c)
+        self.assertIn("temp_arms=%lu", main_c)
+
+        core_main = (REPO_ROOT / "src/core/core_main.c").read_text(encoding="utf-8")
+        self.assertIn("DIAG S3 patch %lu off=0x%lx sz=%lu orig=%s", core_main)
 
     def test_rif_scanners_and_alias_1423_hardening_invariants(self) -> None:
         core_main = (REPO_ROOT / "src/core/core_main.c").read_text(encoding="utf-8")

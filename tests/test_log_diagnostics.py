@@ -212,6 +212,40 @@ class LogDiagnosticsTests(unittest.TestCase):
         codes = {f["code"] for f in report.findings}
         self.assertNotIn("ppfscleanup_deadlock", codes)
 
+    def test_pr72_p2_and_s3_orig_diagnostics(self) -> None:
+        sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff8888",
+            "1.1 kstuff-ng: DIAG fwver=0x1442; entering CFI/int3-hook setup",
+            "1.2 kstuff-ng: DIAG S3 patch 0 off=0xd55093 sz=3 orig=909090",
+            "1.3 kstuff-ng: DIAG S3 patch 1 off=0xd55072 sz=7 orig=err",
+            "1.4 kstuff-ng: DIAG P2 cfg mount_arm=0",
+            "2.0 kstuff-k: #1 P2 cleanup contested word=0xdeb1c0ffee000102 pa=0x1234000",
+            "2.1 kstuff-k: #2 P2 cleanup foreign td=ffff1111 owner=ffff2222 slot=1 ctx=ffff3333",
+            "2.2 kstuff-k: #3 P2 idx parked-reattach waiters=0x4",
+            "2.3 kstuff-ng: DIAG P2 idx reserved=0x7 gp_hits=3 emulated=2 rereserved=0 last_fail=0x0 parked_reattach=1",
+            "2.4 kstuff-ng: DIAG P2 life arm=5 disarm=5 exit=5 sbl_armed=0 kms_armed=0 temp_arms=3",
+            "2.5 kstuff-ng: DIAG P2 cleanup planted=1 emulated=1 last_fail=0x0 armed=0 contested=1 foreign=1 rearm_race=2 arm_err=1",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, sample)
+        self.assertEqual(report.p2_mount_arm, 0)
+        self.assertEqual(report.s3_orig_captured, 1)
+        self.assertEqual(report.p2_temp_unmount_arms, 3)
+        self.assertEqual(report.p2_kms_parked_reattach, 1)
+        codes = {f["code"] for f in report.findings}
+        self.assertTrue(
+            {
+                "p2_cleanup_contested",
+                "p2_cleanup_foreign",
+                "p2_cleanup_rearm_race",
+                "p2_cleanup_arm_error",
+                "p2_kms_parked_reattach",
+            }.issubset(codes)
+        )
+        rendered = analyze_kstuff_log.format_text(Path("1442.log"), [report])
+        self.assertIn("mount_arm=0", rendered)
+        self.assertIn("s3_orig=1", rendered)
+        self.assertIn("temp_arms=3", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

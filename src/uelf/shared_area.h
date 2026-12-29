@@ -8,6 +8,9 @@
 #ifndef KSTUFF_FPKG_P2
 #define KSTUFF_FPKG_P2 0
 #endif
+#ifndef KSTUFF_P2_CLEANUP_MOUNT_ARM
+#define KSTUFF_P2_CLEANUP_MOUNT_ARM 0
+#endif
 #ifndef KSTUFF_DIAG_RETAIL_PROBE
 #define KSTUFF_DIAG_RETAIL_PROBE 0
 #endif
@@ -169,6 +172,16 @@ struct kstuff_gp_probe
     uint64_t cleanup_planted;
     uint64_t cleanup_emulated;
     uint64_t cleanup_last_failure;
+    /* Global kms waiter flags stripped by an earlier getter (!last), preserved across overlapping mounts/aborts. */
+    uint64_t idx_parked_waiters;
+    uint64_t idx_parked_reattach;
+    /* Unscoped/temp unmount arms (logged as a counter instead of per-unmount klog spam). */
+    uint64_t temp_unmount_arms;
+    /* P2 cleanup safety counters: contested restores, foreign/non-cleanup hits, drained rearm-vs-disarm races, arm errors. */
+    uint64_t cleanup_contested_restores;
+    uint64_t cleanup_foreign_hits;
+    uint64_t cleanup_rearm_race;
+    uint64_t cleanup_arm_errors;
 #endif
 };
 
@@ -191,6 +204,15 @@ struct kstuff_gp_probe
 #define KSTUFF_CLEANUP_MTX_POISON 0xdeb1c0ffee000000ull
 #define KSTUFF_CLEANUP_MTX_POISON_SLOT_SHIFT 8
 #define KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK (0x7ull << KSTUFF_CLEANUP_MTX_POISON_SLOT_SHIFT)
+/* Encoding inside kstuff_fpkg_scope.p2_cleanup_pa: bits 0..54 hold the 8-byte-aligned
+ * DMEM offset, bit 55 marks disarm-in-progress, and bits 56..63 count in-flight
+ * readers (rearm/foreign-restore) so disarm waits for them before restoring and
+ * clearing the slot. */
+#define FPKG_P2_CLEANUP_PA_MASK      ((1ull << 55) - 1)
+#define FPKG_P2_CLEANUP_PA_DISARMING (1ull << 55)
+#define FPKG_P2_CLEANUP_PA_REF_SHIFT 56
+#define FPKG_P2_CLEANUP_PA_REF_ONE   (1ull << FPKG_P2_CLEANUP_PA_REF_SHIFT)
+#define FPKG_P2_CLEANUP_PA_REF_MASK  (0xffull << FPKG_P2_CLEANUP_PA_REF_SHIFT)
 
 /* Outcomes of hijacked sceSblPfsClearKey lock returns, relayed to klog. */
 struct kstuff_fpkg_p2_clear_stats
