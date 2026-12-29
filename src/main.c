@@ -36,19 +36,38 @@ extern uint64_t kstuff_shared_area_kernel;
    A klog thread and a file thread each drain their own queue; a panic still leaves the synced file. */
 struct p3_queue
 {
-    char buf[16384];
+    char* buf;
+    size_t cap;
     size_t len;
     uint64_t dropped;
     uint64_t drained;
     pthread_mutex_t lock;
 };
 #ifndef KSTUFF_P3_FILE_LOG
-#define KSTUFF_P3_FILE_LOG 0
+#define KSTUFF_P3_FILE_LOG 1
+#endif
+#if KSTUFF_P3_FILE_LOG
+#ifndef KSTUFF_P3_FILE_FSYNC_MS
+#define KSTUFF_P3_FILE_FSYNC_MS 5000u
+#endif
+#ifndef KSTUFF_P3_FILE_MAX_BYTES
+#define KSTUFF_P3_FILE_MAX_BYTES (2u * 1024u * 1024u)
+#endif
 #endif
 
-static struct p3_queue s_p3_klog = { .lock = PTHREAD_MUTEX_INITIALIZER };
+static char s_p3_klog_buf[16384];
+static struct p3_queue s_p3_klog = {
+    .buf = s_p3_klog_buf,
+    .cap = sizeof(s_p3_klog_buf),
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+};
 #if KSTUFF_P3_FILE_LOG
-static struct p3_queue s_p3_file = { .lock = PTHREAD_MUTEX_INITIALIZER };
+static char s_p3_file_buf[65536];
+static struct p3_queue s_p3_file = {
+    .buf = s_p3_file_buf,
+    .cap = sizeof(s_p3_file_buf),
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+};
 #endif
 
 static void p3_queue_put(struct p3_queue* q, const char* s, size_t n)
@@ -59,7 +78,7 @@ static void p3_queue_put(struct p3_queue* q, const char* s, size_t n)
         __atomic_add_fetch(&q->dropped, 1, __ATOMIC_RELAXED);
         return;
     }
-    if(q->len + n <= sizeof(q->buf))
+    if(q->len + n <= q->cap)
     {
         memcpy(q->buf + q->len, s, n);
         q->len += n;
@@ -100,7 +119,7 @@ static volatile uint64_t s_p3_klog_busy_since;
 #define P3_STAGE(s) ((void)0)
 #endif
 
-static void p3_relay(const char* fmt, ...)
+static void p3_relay_ex(int to_file, const char* fmt, ...)
 {
     char line[512];
     va_list ap;
@@ -113,14 +132,22 @@ static void p3_relay(const char* fmt, ...)
         n = sizeof(line) - 1;
     p3_queue_put(&s_p3_klog, line, (size_t)n);
 #if KSTUFF_P3_FILE_LOG
-    uint64_t ms = p3_now_ms();
-    char stamped[sizeof(line) + 32];
-    int m = snprintf(stamped, sizeof(stamped), "%lu.%03lu %s",
-                     (unsigned long)(ms / 1000), (unsigned long)(ms % 1000), line);
-    if(m > 0)
-        p3_queue_put(&s_p3_file, stamped, (size_t)m < sizeof(stamped) ? (size_t)m : sizeof(stamped) - 1);
+    if(to_file || KSTUFF_P3_FILE_LOG >= 2)
+    {
+        uint64_t ms = p3_now_ms();
+        char stamped[sizeof(line) + 32];
+        int m = snprintf(stamped, sizeof(stamped), "%lu.%03lu %s",
+                         (unsigned long)(ms / 1000), (unsigned long)(ms % 1000), line);
+        if(m > 0)
+            p3_queue_put(&s_p3_file, stamped, (size_t)m < sizeof(stamped) ? (size_t)m : sizeof(stamped) - 1);
+    }
+#else
+    (void)to_file;
 #endif
 }
+
+#define p3_relay(...) p3_relay_ex(1, __VA_ARGS__)
+#define p3_relay_verbose(...) p3_relay_ex(0, __VA_ARGS__)
 
 #if KSTUFF_P3_FILE_LOG
 /* Tee for the payload's klog_printf shim (fpkglog_printf): lets kstuff_p3.log
@@ -148,7 +175,7 @@ void p3_file_sink(const char* s, size_t n)
 static void* p3_klog_thread(void* arg)
 {
     (void)arg;
-    static char batch[sizeof(s_p3_klog.buf)];
+    static char batch[sizeof(s_p3_klog_buf)];
     char one[600];
     for(;;)
     {
@@ -177,12 +204,44 @@ static void* p3_klog_thread(void* arg)
 }
 
 #if KSTUFF_P3_FILE_LOG
+#if KSTUFF_KLOGK && KSTUFF_P3_FILE_LOG == 1
+static int klogk_line_is_urgent(const char* s)
+{
+    const char* t = strstr(s, " t=");
+    if(!t)
+        return 0;
+    t += 3;
+    while(*t >= '0' && *t <= '9')
+        t++;
+    return t[0] == ' ' && t[1] == '!' && t[2] == ' ';
+}
+#endif
+
+static int p3_file_open_log(void)
+{
+    int fd = open("/data/kstuff_p3.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if(fd < 0)
+        return -1;
+    off_t sz = lseek(fd, 0, SEEK_END);
+    if(sz >= (off_t)KSTUFF_P3_FILE_MAX_BYTES)
+    {
+        close(fd);
+        (void)rename("/data/kstuff_p3.log", "/data/kstuff_p3.log.old");
+        fd = open("/data/kstuff_p3.log", O_WRONLY | O_CREAT | O_APPEND | O_TRUNC, 0644);
+    }
+    return fd;
+}
+
 static void* p3_writer(void* arg)
 {
     (void)arg;
-    static char batch[sizeof(s_p3_file.buf)];
+    static char batch[sizeof(s_p3_file_buf)];
     int fd = -1;
     uint64_t last_hb = 0;
+#if KSTUFF_P3_FILE_FSYNC_MS > 0
+    uint64_t last_fsync = 0;
+    size_t dirty_bytes = 0;
+#endif
     for(;;)
     {
         usleep(100000);
@@ -196,34 +255,51 @@ static void* p3_writer(void* arg)
             uint64_t busy = s_p3_klog_busy_since;
             uint64_t for_ms = (stage_ms && now > stage_ms) ? (now - stage_ms) : 0;
             uint64_t busy_ms = (busy && now > busy) ? (now - busy) : 0;
-            char hb[256];
-            int m = snprintf(hb, sizeof(hb),
-                "%lu.%03lu kstuff-ng: DIAG P3 writer hb stage=%s for_ms=%lu iter=%lu klog_busy_ms=%lu\n",
-                (unsigned long)(now / 1000), (unsigned long)(now % 1000),
-                st >= 0 && st < P3_ST_COUNT ? s_p3_stage_names[st] : "?",
-                (unsigned long)for_ms, (unsigned long)s_p3_iter,
-                (unsigned long)busy_ms);
-            if(m > 0)
+            if(KSTUFF_P3_FILE_LOG >= 2 || for_ms >= 5000 || busy_ms >= 5000)
             {
-                p3_queue_put(&s_p3_file, hb, (size_t)m < sizeof(hb) ? (size_t)m : sizeof(hb) - 1);
-                p3_queue_put(&s_p3_klog, hb, (size_t)m < sizeof(hb) ? (size_t)m : sizeof(hb) - 1);
+                char hb[256];
+                int m = snprintf(hb, sizeof(hb),
+                    "%lu.%03lu kstuff-ng: DIAG P3 writer hb stage=%s for_ms=%lu iter=%lu klog_busy_ms=%lu\n",
+                    (unsigned long)(now / 1000), (unsigned long)(now % 1000),
+                    st >= 0 && st < P3_ST_COUNT ? s_p3_stage_names[st] : "?",
+                    (unsigned long)for_ms, (unsigned long)s_p3_iter,
+                    (unsigned long)busy_ms);
+                if(m > 0)
+                {
+                    size_t hb_len = (size_t)m < sizeof(hb) ? (size_t)m : sizeof(hb) - 1;
+                    p3_queue_put(&s_p3_file, hb, hb_len);
+                    p3_queue_put(&s_p3_klog, hb, hb_len);
+                }
             }
         }
         size_t len = p3_queue_take(&s_p3_file, batch);
-        if(!len)
-            continue;
-        if(fd < 0)
-            fd = open("/data/kstuff_p3.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if(fd < 0)
-            continue;
-        uint64_t start = p3_now_ms();
-        write(fd, batch, len);
-        fsync(fd);
-        __atomic_add_fetch(&s_p3_file.drained, 1, __ATOMIC_RELAXED);
-        uint64_t end = p3_now_ms();
-        uint64_t took = end > start ? end - start : 0;
-        if(took >= 1000)
-            p3_relay("kstuff-ng: DIAG P3 fsync slow ms=%lu bytes=%lu\n", (unsigned long)took, (unsigned long)len);
+        if(len)
+        {
+            if(fd < 0)
+                fd = p3_file_open_log();
+            if(fd >= 0)
+            {
+                (void)write(fd, batch, len);
+                __atomic_add_fetch(&s_p3_file.drained, 1, __ATOMIC_RELAXED);
+#if KSTUFF_P3_FILE_FSYNC_MS > 0
+                dirty_bytes += len;
+#endif
+            }
+        }
+#if KSTUFF_P3_FILE_FSYNC_MS > 0
+        if(fd >= 0 && dirty_bytes && (!last_fsync || now - last_fsync >= KSTUFF_P3_FILE_FSYNC_MS))
+        {
+            uint64_t start = p3_now_ms();
+            fsync(fd);
+            uint64_t end = p3_now_ms();
+            last_fsync = end;
+            uint64_t took = end > start ? end - start : 0;
+            if(took >= 1000)
+                p3_relay("kstuff-ng: DIAG P3 fsync slow ms=%lu bytes=%lu\n",
+                         (unsigned long)took, (unsigned long)dirty_bytes);
+            dirty_bytes = 0;
+        }
+#endif
     }
     return 0;
 }
@@ -247,17 +323,18 @@ static int p3_drain_trace(const struct kstuff_fself_p3* p3, uint64_t* seen)
         return 0;
     if(end - *seen > SHARED_FSELF_P3_TRACE_SLOTS)
     {
-        p3_relay("kstuff-ng: DIAG P3 trace lost %lu events\n",
-                 (unsigned long)(end - *seen - SHARED_FSELF_P3_TRACE_SLOTS));
+        p3_relay_verbose("kstuff-ng: DIAG P3 trace lost %lu events\n",
+                         (unsigned long)(end - *seen - SHARED_FSELF_P3_TRACE_SLOTS));
         *seen = end - SHARED_FSELF_P3_TRACE_SLOTS;
     }
     for(; *seen < end; ++*seen)
     {
         const struct kstuff_fself_p3_event* ev = &p3->trace[*seen % SHARED_FSELF_P3_TRACE_SLOTS];
-        p3_relay("kstuff-ng: DIAG P3 ev %lu t=%u %s %s id=%u n=%u v=0x%x\n", (unsigned long)*seen,
-                 ev->tsc, ev->site < sizeof(sites) / sizeof(sites[0]) ? sites[ev->site] : "?",
-                 ev->outcome < sizeof(outcomes) / sizeof(outcomes[0]) ? outcomes[ev->outcome] : "?",
-                 ev->id, ev->count, ev->value);
+        const int ev_urgent = ev->outcome == 2 || ev->outcome == 6 || ev->outcome == 7;
+        p3_relay_ex(ev_urgent, "kstuff-ng: DIAG P3 ev %lu t=%u %s %s id=%u n=%u v=0x%x\n", (unsigned long)*seen,
+                    ev->tsc, ev->site < sizeof(sites) / sizeof(sites[0]) ? sites[ev->site] : "?",
+                    ev->outcome < sizeof(outcomes) / sizeof(outcomes[0]) ? outcomes[ev->outcome] : "?",
+                    ev->id, ev->count, ev->value);
     }
     return 1;
 }
@@ -448,8 +525,10 @@ int main(void)
     uint64_t p3_first_fself_ms = 0;
     uint64_t p3_last_heartbeat_ms = 0;
     // Proves the relay itself kept running through a game session; a gap here means the thread was not scheduled.
-    enum { P3_ALIVE_MS = 5000 };
+    enum { P3_ALIVE_MS = 5000, P3_FILE_SUMMARY_MS = 60000 };
     uint64_t p3_last_alive_ms = 0;
+    uint64_t p3_last_file_alive_ms = 0;
+    uint64_t p3_last_file_fself_ms = 0;
 #endif
 #if KSTUFF_KLOGK
     // state, busy, bad, rate, lines/256 last printed: drops are the counters to read when kstuff-k: #n numbers skip.
@@ -627,15 +706,24 @@ int main(void)
         && (klogk.state != klogk_seen[0] || klogk.busy != klogk_seen[1] || klogk.bad != klogk_seen[2]
          || klogk.rate != klogk_seen[3] || klogk.lines >> 8 != klogk_seen[4]))
         {
+            const int klogk_to_file = klogk.state != klogk_seen[0] || klogk.refused != 0 || klogk.bad != klogk_seen[2];
             klogk_seen[0] = klogk.state;
             klogk_seen[1] = klogk.busy;
             klogk_seen[2] = klogk.bad;
             klogk_seen[3] = klogk.rate;
             klogk_seen[4] = klogk.lines >> 8;
+#if KSTUFF_FSELF_P3
+            p3_relay_ex(klogk_to_file, "kstuff-ng: DIAG klogk state=%lu refused=0x%lx seq=%lu lines=%lu busy=%lu rate=%lu bad=%lu\n",
+                (unsigned long)klogk.state, (unsigned long)klogk.refused, (unsigned long)klogk.seq,
+                (unsigned long)klogk.lines, (unsigned long)klogk.busy, (unsigned long)klogk.rate,
+                (unsigned long)klogk.bad);
+#else
+            (void)klogk_to_file;
             DIAG_PRINTF("kstuff-ng: DIAG klogk state=%lu refused=0x%lx seq=%lu lines=%lu busy=%lu rate=%lu bad=%lu\n",
                 (unsigned long)klogk.state, (unsigned long)klogk.refused, (unsigned long)klogk.seq,
                 (unsigned long)klogk.lines, (unsigned long)klogk.busy, (unsigned long)klogk.rate,
                 (unsigned long)klogk.bad);
+#endif
         }
 #endif
 #if KSTUFF_FSELF_P3
@@ -652,10 +740,14 @@ int main(void)
             // Acquisitions churn constantly, so this line is rate-limited to the 1 s pass.
             if(p3_full_pass && memcmp(lock_now, p3_lock_seen, sizeof(lock_now)))
             {
+                const int lock_to_file = p3.heals != p3_lock_seen[4]
+                                      || p3.rearms != p3_lock_seen[5]
+                                      || p3.handovers != p3_lock_seen[3]
+                                      || p3.handover_ret != 0;
                 uint64_t word = 0;
                 status_copyout(p3.lock + 0x18, &word, sizeof(word));
                 memcpy(p3_lock_seen, lock_now, sizeof(lock_now));
-                p3_relay("kstuff-ng: DIAG P3 lock acquired=%lu pass=%lu returns=%lu sleeps=%lu wakes=%lu restarts=%lu handoffs=%lu spins=%lu handovers=%lu handover_ret=0x%lx heals=%lu rearms=%lu word=0x%lx shadow=0x%lx\n",
+                p3_relay_ex(lock_to_file, "kstuff-ng: DIAG P3 lock acquired=%lu pass=%lu returns=%lu sleeps=%lu wakes=%lu restarts=%lu handoffs=%lu spins=%lu handovers=%lu handover_ret=0x%lx heals=%lu rearms=%lu word=0x%lx shadow=0x%lx\n",
                     (unsigned long)p3.acquired, (unsigned long)p3.passthrough, (unsigned long)p3.returns,
                     (unsigned long)p3.sleeps, (unsigned long)p3.wakes, (unsigned long)p3.restarts,
                     (unsigned long)p3.handoffs, (unsigned long)p3.spins, (unsigned long)p3.handovers,
@@ -683,15 +775,23 @@ int main(void)
             if(memcmp(fself_now, p3_fself_seen, sizeof(fself_now)))
             {
                 memcpy(p3_fself_seen, fself_now, sizeof(fself_now));
+                int fself_first_hit = 0;
                 if(p3_first_fself && (p3.verify_swapped | p3.loadable_emulated | p3.segment_emulated
                                     | p3.block_emulated | p3.multi_emulated | p3.denied))
                 {
                     p3_first_fself = 0;
                     p3_first_fself_ms = p3_ms;
+                    fself_first_hit = 1;
                     p3_relay("kstuff-ng: DIAG P3 first FSELF event (lock acquired=%lu sleeps=%lu handoffs=%lu)\n",
                         (unsigned long)p3.acquired, (unsigned long)p3.sleeps, (unsigned long)p3.handoffs);
                 }
-                p3_relay("kstuff-ng: DIAG P3 fself hdr=%lu auth=%lu seg=%lu blk=%lu mblk=%lu tries=%lu deny=%lu native=%lu alias=%lu fin=%lu live=%lu last_fail=0x%lx\n",
+                const int fself_to_file = fself_first_hit
+                                       || p3.last_failure != 0 || p3.denied != 0 || p3.ctx_alias != 0
+                                       || !p3_last_file_fself_ms
+                                       || p3_ms - p3_last_file_fself_ms >= P3_FILE_SUMMARY_MS;
+                if(fself_to_file)
+                    p3_last_file_fself_ms = p3_ms;
+                p3_relay_ex(fself_to_file, "kstuff-ng: DIAG P3 fself hdr=%lu auth=%lu seg=%lu blk=%lu mblk=%lu tries=%lu deny=%lu native=%lu alias=%lu fin=%lu live=%lu last_fail=0x%lx\n",
                     (unsigned long)p3.verify_swapped, (unsigned long)p3.loadable_emulated,
                     (unsigned long)p3.segment_emulated, (unsigned long)p3.block_emulated,
                     (unsigned long)p3.multi_emulated, (unsigned long)p3.copy_tries,
@@ -700,7 +800,7 @@ int main(void)
                     (unsigned long)p3.live_ctx, (unsigned long)p3.last_failure);
 #if KSTUFF_FSELF_P3_NOXO
                 if(p3.xo_eligible)
-                    p3_relay("kstuff-ng: DIAG P3 xo eligible=%lu listed=%lu present=%lu\n",
+                    p3_relay_ex(fself_to_file, "kstuff-ng: DIAG P3 xo eligible=%lu listed=%lu present=%lu\n",
                         (unsigned long)p3.xo_eligible, (unsigned long)p3.xo_listed,
                         (unsigned long)p3.xo_present);
 #endif
@@ -713,7 +813,7 @@ int main(void)
         && p3_ms - p3_last_heartbeat_ms >= P3_HEARTBEAT_MS)
         {
             p3_last_heartbeat_ms = p3_ms;
-            p3_relay("kstuff-ng: DIAG P3 hb acquired=%lu pass=%lu returns=%lu sleeps=%lu trace=%lu native=%lu mblk=%lu blk=%lu deny=%lu live=%lu\n",
+            p3_relay_verbose("kstuff-ng: DIAG P3 hb acquired=%lu pass=%lu returns=%lu sleeps=%lu trace=%lu native=%lu mblk=%lu blk=%lu deny=%lu live=%lu\n",
                 (unsigned long)p3.acquired, (unsigned long)p3.passthrough, (unsigned long)p3.returns,
                 (unsigned long)p3.sleeps, (unsigned long)p3.trace_seq, (unsigned long)p3.native_loads,
                 (unsigned long)p3.multi_emulated, (unsigned long)p3.block_emulated,
@@ -722,8 +822,12 @@ int main(void)
         if(have_p3 && p3_ms - p3_last_alive_ms >= P3_ALIVE_MS)
         {
             p3_last_alive_ms = p3_ms;
+            const int alive_to_file = !p3_last_file_alive_ms
+                                   || p3_ms - p3_last_file_alive_ms >= P3_FILE_SUMMARY_MS;
+            if(alive_to_file)
+                p3_last_file_alive_ms = p3_ms;
             // klog_out/file_out stalling while the other advances shows which sink blocked during a game.
-            p3_relay("kstuff-ng: DIAG P3 alive ms=%lu acquired=%lu trace=%lu mblk=%lu blk=%lu live=%lu klog_out=%lu klog_drop=%lu file_out=%lu file_drop=%lu\n",
+            p3_relay_ex(alive_to_file, "kstuff-ng: DIAG P3 alive ms=%lu acquired=%lu trace=%lu mblk=%lu blk=%lu live=%lu klog_out=%lu klog_drop=%lu file_out=%lu file_drop=%lu\n",
                 (unsigned long)p3_ms, (unsigned long)p3.acquired, (unsigned long)p3.trace_seq,
                 (unsigned long)p3.multi_emulated, (unsigned long)p3.block_emulated, (unsigned long)p3.live_ctx,
                 (unsigned long)__atomic_load_n(&s_p3_klog.drained, __ATOMIC_RELAXED),
@@ -791,15 +895,22 @@ int main(void)
                                 && !memcmp(klogk_line, "kstuff-k:", 9))
                                 {
 #if KSTUFF_P3_FILE_LOG
-                                    char stamped[sizeof(klogk_line) + 32];
-                                    int m = snprintf(stamped, sizeof(stamped),
-                                                     "%lu.%03lu %s\n",
-                                                     (unsigned long)(p3_now_ms() / 1000),
-                                                     (unsigned long)(p3_now_ms() % 1000),
-                                                     klogk_line);
-                                    if(m > 0)
-                                        p3_queue_put(&s_p3_file, stamped,
-                                                     (size_t)m < sizeof(stamped) ? (size_t)m : sizeof(stamped) - 1);
+#if KSTUFF_P3_FILE_LOG >= 2
+                                    {
+#else
+                                    if(klogk_line_is_urgent(klogk_line))
+                                    {
+#endif
+                                        char stamped[sizeof(klogk_line) + 32];
+                                        int m = snprintf(stamped, sizeof(stamped),
+                                                         "%lu.%03lu %s\n",
+                                                         (unsigned long)(p3_now_ms() / 1000),
+                                                         (unsigned long)(p3_now_ms() % 1000),
+                                                         klogk_line);
+                                        if(m > 0)
+                                            p3_queue_put(&s_p3_file, stamped,
+                                                         (size_t)m < sizeof(stamped) ? (size_t)m : sizeof(stamped) - 1);
+                                    }
 #endif
 #if KSTUFF_DIAG_RETAIL_PROBE
                                     if(strstr(klogk_line, "DIAGSV")
@@ -827,7 +938,7 @@ int main(void)
         P3_STAGE(P3_ST_GETPPID);
         (void)getppid();
         P3_STAGE(P3_ST_SLEEP);
-#if KSTUFF_KLOGK && (KSTUFF_P3_FILE_LOG || KSTUFF_DIAG_RETAIL_PROBE)
+#if KSTUFF_KLOGK && (KSTUFF_P3_FILE_LOG >= 2 || KSTUFF_DIAG_RETAIL_PROBE)
         if(klogk_mirror && !fpkg_manager_shutting_down())
             p3_last_event_ms = p3_ms;
 #endif

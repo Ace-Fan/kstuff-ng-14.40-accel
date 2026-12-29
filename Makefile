@@ -58,8 +58,9 @@ endif
 # Off by default while isolating 14.42 concurrent mount/ppfs hang reports.
 KSTUFF_P2_CLEANUP_MOUNT_ARM ?= 0
 KSTUFF_FSELF_P3_NOXO ?= 1
-# 14.xx diagnostic file logger (/data/kstuff_p3.log); off by default to avoid unbounded SSD writes
-KSTUFF_P3_FILE_LOG ?= 0
+# 14.xx diagnostic file logger (/data/kstuff_p3.log):
+#   0 = off, 1 = minimal release log (default), 2 = full verbose trace
+KSTUFF_P3_FILE_LOG ?= 1
 CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_P2_CLEANUP_MOUNT_ARM=$(KSTUFF_P2_CLEANUP_MOUNT_ARM) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_P3_FILE_LOG=$(KSTUFF_P3_FILE_LOG) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE) -DKSTUFF_DIAG_TEXTDUMP=$(KSTUFF_DIAG_TEXTDUMP) -DKSTUFF_DIAG_MARKERS=$(KSTUFF_DIAG_MARKERS) -DKSTUFF_DIAG_RETAIL_PROBE=$(KSTUFF_DIAG_RETAIL_PROBE)
 ifneq ($(KSTUFF_DIAG_STDOUT),0)
 CPPFLAGS += -Dklog_printf=diag_klog_printf
@@ -81,7 +82,9 @@ endif
 endif
 ifneq ($(KSTUFF_P3_FILE_LOG),0)
 ifneq ($(KSTUFF_P3_FILE_LOG),1)
-$(error KSTUFF_P3_FILE_LOG must be 0 or 1)
+ifneq ($(KSTUFF_P3_FILE_LOG),2)
+$(error KSTUFF_P3_FILE_LOG must be 0, 1, or 2)
+endif
 endif
 endif
 
