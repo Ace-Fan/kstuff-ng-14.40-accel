@@ -75,16 +75,15 @@ static void scan_rif_expiry(const unsigned char* buf, size_t tail, size_t total,
     }
 }
 
-static void scan_rif_ioctl(const unsigned char* buf, size_t tail, size_t total,
-                           uint64_t base_off, struct shellcore_scan_state* st)
+static void scan_rif_ioctl_sig(const unsigned char* buf, size_t tail,
+                               size_t total, uint64_t base_off,
+                               const unsigned char* sig, size_t sig_len,
+                               struct shellcore_scan_state* st)
 {
-    static const unsigned char sig[SHELLCORE_SCAN_RIF_IOCTL_SIG_LEN] = {
-        0x89, 0xF8, 0x85, 0xFF, 0x78, 0x01, 0xC3, 0x8D, 0x88
-    };
-    if(total < SHELLCORE_SCAN_RIF_IOCTL_SIG_LEN)
+    if(total < sig_len)
         return;
-    const size_t limit = total - (SHELLCORE_SCAN_RIF_IOCTL_SIG_LEN - 1);
-    size_t pos = window_start_for(tail, SHELLCORE_SCAN_RIF_IOCTL_SIG_LEN);
+    const size_t limit = total - (sig_len - 1);
+    size_t pos = window_start_for(tail, sig_len);
     while(pos < limit)
     {
         const unsigned char* hit = memchr(buf + pos, sig[0], limit - pos);
@@ -92,7 +91,7 @@ static void scan_rif_ioctl(const unsigned char* buf, size_t tail, size_t total,
             break;
         size_t i = (size_t)(hit - buf);
         pos = i + 1;
-        if(memcmp(hit + 1, sig + 1, SHELLCORE_SCAN_RIF_IOCTL_SIG_LEN - 1) != 0)
+        if(memcmp(hit + 1, sig + 1, sig_len - 1) != 0)
             continue;
         st->rif_ioctl_matches++;
         if(!st->rif_ioctl_found)
@@ -101,6 +100,23 @@ static void scan_rif_ioctl(const unsigned char* buf, size_t tail, size_t total,
             st->rif_ioctl_site = base_off + i;
         }
     }
+}
+
+static void scan_rif_ioctl(const unsigned char* buf, size_t tail, size_t total,
+                           uint64_t base_off, struct shellcore_scan_state* st)
+{
+    /* 14.20+ mapping tail: mov eax,edi; test edi,edi; js+1; ret; lea ecx,[rax-...] */
+    static const unsigned char sig_default[SHELLCORE_SCAN_RIF_IOCTL_SIG_LEN] = {
+        0x89, 0xF8, 0x85, 0xFF, 0x78, 0x01, 0xC3, 0x8D, 0x88
+    };
+    /* 14.00 mapping tail: mov eax,edi; test edi,edi; js+1; ret; cmp eax,0x817b1220 */
+    static const unsigned char sig_1400[SHELLCORE_SCAN_RIF_IOCTL_SIG_1400_LEN] = {
+        0x89, 0xF8, 0x85, 0xFF, 0x78, 0x01, 0xC3, 0x3D, 0x20, 0x12, 0x7B, 0x81
+    };
+    scan_rif_ioctl_sig(buf, tail, total, base_off, sig_default,
+                       sizeof(sig_default), st);
+    scan_rif_ioctl_sig(buf, tail, total, base_off, sig_1400,
+                       sizeof(sig_1400), st);
 }
 
 void shellcore_scan_window(const unsigned char* buf, size_t tail, size_t total,

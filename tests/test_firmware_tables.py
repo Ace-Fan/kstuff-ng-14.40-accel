@@ -334,7 +334,10 @@ class FirmwareTablesTests(unittest.TestCase):
         self.assertIn("st.rif_ioctl_matches != 1", body)
         self.assertNotIn("matches > 1", scan_c)
         self.assertIn("window_start_for(tail, SHELLCORE_SCAN_RIF_EXPIRY_HDR_LEN)", scan_c)
-        self.assertIn("window_start_for(tail, SHELLCORE_SCAN_RIF_IOCTL_SIG_LEN)", scan_c)
+        self.assertIn("window_start_for(tail, sig_len)", scan_c)
+        self.assertIn("SHELLCORE_SCAN_RIF_IOCTL_SIG_1400_LEN = 12", scan_h)
+        self.assertIn("scan_rif_ioctl_sig(buf, tail, total, base_off, sig_default,", scan_c)
+        self.assertIn("scan_rif_ioctl_sig(buf, tail, total, base_off, sig_1400,", scan_c)
 
         transport = (REPO_ROOT / "src/fpkg/a53_transport.c").read_text(encoding="utf-8")
         self.assertIn("const uint8_t no_reply[ALIAS_1423_EMPTY_REPLY_SIZE] = {0};", transport)
