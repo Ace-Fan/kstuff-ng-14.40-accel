@@ -1796,24 +1796,44 @@ static int scan_and_patch_shellcore_text(
         }
     }
 
-    if(!st.rif_ioctl_found || st.rif_ioctl_matches != 1)
     {
-        klog_printf("kstuff-ng: DIAG RIF ioctl result bypass skipped: %d matches\n",
-                    st.rif_ioctl_matches);
-    }
-    else
-    {
-        const uint8_t patch[3] = { 0x31, 0xC0, 0xC3 };
-        if(lock_shellcore_range(pid, shellcore_base + st.rif_ioctl_site,
-                                sizeof(patch), locked)
-        || phys_copyin(shellcore_base + st.rif_ioctl_site, patch,
-                       sizeof(patch), dmap, cr3))
+        /* Prefer a unique 14.20+ default match (14.42 has an unrelated copy of
+         * the 14.00 cmp tail alongside the real RifMgr ioctl mapper); fall back
+         * to the 14.00 tail only when the default signature has 0 matches. */
+        int use_alt = 0;
+        uint64_t rif_site = 0;
+        int have_rif_site = 0;
+        if(st.rif_ioctl_found && st.rif_ioctl_matches == 1)
         {
-            shellcore_fpkg_fail("RIF ioctl ShellCore patch failed");
-            return -1;
+            rif_site = st.rif_ioctl_site;
+            have_rif_site = 1;
         }
-        klog_printf("kstuff-ng: DIAG RIF ioctl result bypass ShellCore+0x%lx\n",
-                    (unsigned long)st.rif_ioctl_site);
+        else if(st.rif_ioctl_matches == 0 && st.rif_ioctl_1400_found
+             && st.rif_ioctl_1400_matches == 1)
+        {
+            rif_site = st.rif_ioctl_1400_site;
+            have_rif_site = 1;
+            use_alt = 1;
+        }
+        if(!have_rif_site)
+        {
+            klog_printf("kstuff-ng: DIAG RIF ioctl result bypass skipped: default=%d alt=%d\n",
+                        st.rif_ioctl_matches, st.rif_ioctl_1400_matches);
+        }
+        else
+        {
+            const uint8_t patch[3] = { 0x31, 0xC0, 0xC3 };
+            if(lock_shellcore_range(pid, shellcore_base + rif_site,
+                                    sizeof(patch), locked)
+            || phys_copyin(shellcore_base + rif_site, patch,
+                           sizeof(patch), dmap, cr3))
+            {
+                shellcore_fpkg_fail("RIF ioctl ShellCore patch failed");
+                return -1;
+            }
+            klog_printf("kstuff-ng: DIAG RIF ioctl result bypass ShellCore+0x%lx%s\n",
+                        (unsigned long)rif_site, use_alt ? " (14.00 sig)" : "");
+        }
     }
     return 0;
 }

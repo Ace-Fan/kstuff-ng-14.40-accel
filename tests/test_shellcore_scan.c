@@ -224,9 +224,11 @@ int main(void)
         memcpy(img + SHELLCORE_SCAN_CHUNK + 128, k_rif_ioctl_1400_decoy, sizeof(k_rif_ioctl_1400_decoy));
         struct shellcore_scan_state st = {0};
         run_scan(img, len, SIZE_MAX, &st);
-        assert(st.rif_ioctl_found == 1);
-        assert(st.rif_ioctl_matches == 1);
-        assert(st.rif_ioctl_site == pos);
+        assert(st.rif_ioctl_found == 0);
+        assert(st.rif_ioctl_matches == 0);
+        assert(st.rif_ioctl_1400_found == 1);
+        assert(st.rif_ioctl_1400_matches == 1);
+        assert(st.rif_ioctl_1400_site == pos);
         free(img);
     }
     {
@@ -237,9 +239,11 @@ int main(void)
         memcpy(img + pos, k_rif_ioctl_1400_sig, sizeof(k_rif_ioctl_1400_sig));
         struct shellcore_scan_state st = {0};
         run_scan(img, len, SIZE_MAX, &st);
-        assert(st.rif_ioctl_found == 1);
-        assert(st.rif_ioctl_matches == 1);
-        assert(st.rif_ioctl_site == pos);
+        assert(st.rif_ioctl_found == 0);
+        assert(st.rif_ioctl_matches == 0);
+        assert(st.rif_ioctl_1400_found == 1);
+        assert(st.rif_ioctl_1400_matches == 1);
+        assert(st.rif_ioctl_1400_site == pos);
         free(img);
     }
     {
@@ -249,9 +253,11 @@ int main(void)
         assert(st.rif_ioctl_found == 1);
         assert(st.rif_ioctl_matches == 1);
         assert(st.rif_ioctl_site == 0x100);
+        assert(st.rif_ioctl_1400_matches == 0);
     }
     {
-        /* Both default and 14.00 signatures in one image must be treated as ambiguous. */
+        /* Default and 14.00 signatures in one image (seen on 14.42 retail) must
+         * be counted separately so the unique default site still wins. */
         size_t len = SHELLCORE_SCAN_CHUNK * 2;
         unsigned char* img = calloc(1, len);
         assert(img != NULL);
@@ -260,7 +266,25 @@ int main(void)
         struct shellcore_scan_state st = {0};
         run_scan(img, len, SIZE_MAX, &st);
         assert(st.rif_ioctl_found == 1);
-        assert(st.rif_ioctl_matches == 2);
+        assert(st.rif_ioctl_matches == 1);
+        assert(st.rif_ioctl_site == SHELLCORE_SCAN_CHUNK + 64);
+        assert(st.rif_ioctl_1400_found == 1);
+        assert(st.rif_ioctl_1400_matches == 1);
+        assert(st.rif_ioctl_1400_site == 64);
+        free(img);
+    }
+    {
+        /* Duplicate 14.00 signature alone -> rif_ioctl_1400_matches == 2. */
+        size_t len = SHELLCORE_SCAN_CHUNK * 2;
+        unsigned char* img = calloc(1, len);
+        assert(img != NULL);
+        memcpy(img + 64, k_rif_ioctl_1400_sig, sizeof(k_rif_ioctl_1400_sig));
+        memcpy(img + SHELLCORE_SCAN_CHUNK + 64, k_rif_ioctl_1400_sig, sizeof(k_rif_ioctl_1400_sig));
+        struct shellcore_scan_state st = {0};
+        run_scan(img, len, SIZE_MAX, &st);
+        assert(st.rif_ioctl_matches == 0);
+        assert(st.rif_ioctl_1400_found == 1);
+        assert(st.rif_ioctl_1400_matches == 2);
         free(img);
     }
     {
@@ -271,9 +295,10 @@ int main(void)
         memcpy(img + SHELLCORE_SCAN_CHUNK * 2 + 12, k_rif_ioctl_1400_sig, sizeof(k_rif_ioctl_1400_sig));
         struct shellcore_scan_state st = {0};
         run_scan(img, len, SHELLCORE_SCAN_CHUNK, &st);
-        assert(st.rif_ioctl_found == 1);
-        assert(st.rif_ioctl_matches == 1);
-        assert(st.rif_ioctl_site == SHELLCORE_SCAN_CHUNK * 2 + 12);
+        assert(st.rif_ioctl_matches == 0);
+        assert(st.rif_ioctl_1400_found == 1);
+        assert(st.rif_ioctl_1400_matches == 1);
+        assert(st.rif_ioctl_1400_site == SHELLCORE_SCAN_CHUNK * 2 + 12);
         free(img);
     }
 

@@ -376,14 +376,24 @@ class FirmwareTablesTests(unittest.TestCase):
         self.assertIn("tail = 0;", body)
         self.assertIn("shellcore_scan_window(buf, tail, total, base_off, &st);", body)
         self.assertNotIn("primary + OVERLAP", body)
-        self.assertIn('DIAG RIF ioctl result bypass skipped: %d matches', core_main)
-        self.assertIn("st.rif_ioctl_matches != 1", body)
+        self.assertIn("DIAG RIF ioctl result bypass skipped: default=%d alt=%d", core_main)
+        self.assertIn("st.rif_ioctl_found && st.rif_ioctl_matches == 1", body)
+        self.assertIn("st.rif_ioctl_matches == 0 && st.rif_ioctl_1400_found", body)
+        self.assertIn("st.rif_ioctl_1400_matches == 1", body)
         self.assertNotIn("matches > 1", scan_c)
         self.assertIn("window_start_for(tail, SHELLCORE_SCAN_RIF_EXPIRY_HDR_LEN)", scan_c)
         self.assertIn("window_start_for(tail, sig_len)", scan_c)
         self.assertIn("SHELLCORE_SCAN_RIF_IOCTL_SIG_1400_LEN = 12", scan_h)
+        self.assertIn("int rif_ioctl_1400_matches;", scan_h)
         self.assertIn("scan_rif_ioctl_sig(buf, tail, total, base_off, sig_default,", scan_c)
         self.assertIn("scan_rif_ioctl_sig(buf, tail, total, base_off, sig_1400,", scan_c)
+
+        # All 31 14.42 retail ShellCore patches carry live-verified .expected guards.
+        sc_1442 = (REPO_ROOT / "src/core/shellcore_patches/14_42.h").read_text(encoding="utf-8")
+        guarded_1442 = re.findall(
+            r'\{0x[0-9A-Fa-f]+,\s*"[^"]+",\s*\d+,\s*"[^"]+",\s*\d+\}', sc_1442
+        )
+        self.assertEqual(len(guarded_1442), 31)
 
         transport = (REPO_ROOT / "src/fpkg/a53_transport.c").read_text(encoding="utf-8")
         self.assertIn("const uint8_t no_reply[ALIAS_1423_EMPTY_REPLY_SIZE] = {0};", transport)
