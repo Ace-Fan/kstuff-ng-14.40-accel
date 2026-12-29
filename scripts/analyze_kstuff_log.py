@@ -83,6 +83,17 @@ _RE_ASLR_SUMMARY = re.compile(
 _RE_POST_WAKE_EIO = re.compile(
     r"(\[IOD\].*?ec:\s*0x2c|a53error=0x5|ppfs_wait_a53io_result\(\).*?error=5|\[PlayGoCore\]\[ReportCorruptPackageError\])"
 )
+_RE_P2_CFG = re.compile(r"DIAG P2 cfg mount_arm=(\d+)")
+_RE_P2_CLEANUP_EXT = re.compile(
+    r"DIAG P2 cleanup planted=(\d+)\s+emulated=(\d+)\s+last_fail=(0x[0-9a-fA-F]+)\s+"
+    r"armed=(\d+)\s+contested=(\d+)\s+foreign=(\d+)\s+rearm_race=(\d+)\s+arm_err=(\d+)"
+)
+_RE_P2_IDX_REATTACH = re.compile(r"DIAG P2 idx .*?parked_reattach=(\d+)")
+_RE_P2_LIFE_TEMP = re.compile(r"DIAG P2 life .*?temp_arms=(\d+)")
+_RE_P2_CLEANUP_CONTESTED = re.compile(r"P2 cleanup contested\s+(word=0x[0-9a-fA-F]+.*)")
+_RE_P2_CLEANUP_FOREIGN = re.compile(r"P2 cleanup foreign\s+(td=[0-9a-fA-F]+.*)")
+_RE_P2_KMS_REATTACH_LINE = re.compile(r"P2 idx parked-reattach\s+(waiters=0x[0-9a-fA-F]+)")
+_RE_S3_PATCH_ORIG = re.compile(r"DIAG S3 patch \d+ off=0x[0-9a-fA-F]+ sz=\d+ orig=([0-9a-fA-F]{2,})(?:\s|$)")
 
 
 @dataclass
@@ -114,6 +125,11 @@ class SessionReport:
     p3_lock_heals: int = 0
     p3_lock_rearms: int = 0
     aslr_notf_last: dict[str, int] | None = None
+    p2_mount_arm: int | None = None
+    p2_cleanup_last: dict[str, str | int] | None = None
+    p2_kms_parked_reattach: int = 0
+    p2_temp_unmount_arms: int = 0
+    s3_orig_captured: int = 0
     findings: list[dict[str, str]] = field(default_factory=list)
     last_lines: list[str] = field(default_factory=list)
 
@@ -460,6 +476,46 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
             saw_cleanup_emulated_after_err40 = False
         elif saw_cleanup_err40 and _RE_CLEANUP_EMULATED.search(line):
             saw_cleanup_emulated_after_err40 = True
+        if m := _RE_P2_CFG.search(line):
+            report.p2_mount_arm = int(m.group(1))
+        if m := _RE_P2_CLEANUP_EXT.search(line):
+            report.p2_cleanup_last = {
+                "planted": int(m.group(1)),
+                "emulated": int(m.group(2)),
+                "last_fail": m.group(3),
+                "armed": int(m.group(4)),
+                "contested": int(m.group(5)),
+                "foreign": int(m.group(6)),
+                "rearm_race": int(m.group(7)),
+                "arm_err": int(m.group(8)),
+            }
+        if m := _RE_P2_IDX_REATTACH.search(line):
+            report.p2_kms_parked_reattach = max(report.p2_kms_parked_reattach, int(m.group(1)))
+        if m := _RE_P2_LIFE_TEMP.search(line):
+            report.p2_temp_unmount_arms = max(report.p2_temp_unmount_arms, int(m.group(1)))
+        if m := _RE_P2_CLEANUP_CONTESTED.search(line):
+            _add_finding(
+                report,
+                "p2_cleanup_contested",
+                "PR #72 / 14.42 ppfs triage",
+                f"Contested/flagged cleanup ctx->mtx restore ({m.group(1).strip()})",
+            )
+        if m := _RE_P2_CLEANUP_FOREIGN.search(line):
+            _add_finding(
+                report,
+                "p2_cleanup_foreign",
+                "PR #72 / 14.42 ppfs triage",
+                f"Foreign/non-cleanup hit on ctx->mtx poison ({m.group(1).strip()})",
+            )
+        if m := _RE_P2_KMS_REATTACH_LINE.search(line):
+            _add_finding(
+                report,
+                "p2_kms_parked_reattach",
+                "PR #72 / kms waiter tracking",
+                f"Reattached stripped kms waiter bits ({m.group(1).strip()})",
+            )
+        if _RE_S3_PATCH_ORIG.search(line):
+            report.s3_orig_captured += 1
 
     # Post-scan structural findings
     if saw_post_wake_eio is not None:
@@ -557,6 +613,36 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
             "P3 lock recovery",
             f"heals={report.p3_lock_heals}, rearms={report.p3_lock_rearms}",
         )
+    if report.p2_cleanup_last:
+        c = report.p2_cleanup_last
+        if int(c["contested"]) > 0:
+            _add_finding(
+                report,
+                "p2_cleanup_contested",
+                "PR #72 / 14.42 ppfs triage",
+                f"contested={c['contested']} (last_fail={c['last_fail']})",
+            )
+        if int(c["rearm_race"]) > 0:
+            _add_finding(
+                report,
+                "p2_cleanup_rearm_race",
+                "PR #72 drain guard",
+                f"Drained {c['rearm_race']} in-flight rearm/foreign race(s) before disarm",
+            )
+        if int(c["arm_err"]) > 0:
+            _add_finding(
+                report,
+                "p2_cleanup_arm_error",
+                "PR #72 / EchoStretch#110",
+                f"arm_err={c['arm_err']} (last_fail={c['last_fail']})",
+            )
+    if report.p2_kms_parked_reattach > 0:
+        _add_finding(
+            report,
+            "p2_kms_parked_reattach",
+            "PR #72 / kms waiter tracking",
+            f"parked_reattach={report.p2_kms_parked_reattach}",
+        )
 
     non_empty = [ln.strip() for ln in lines if ln.strip()]
     report.last_lines = non_empty[-3:]
@@ -612,6 +698,24 @@ def format_text(path: Path, sessions: list[SessionReport]) -> str:
                 f"  aslr_notf: arm={a['arm']} disarm={a['disarm']} gp={a['gp']} "
                 f"hijacks={a['hijacks']} applied={a['applied']}"
             )
+        if s.p2_mount_arm is not None or s.p2_cleanup_last or s.s3_orig_captured:
+            parts: list[str] = []
+            if s.p2_mount_arm is not None:
+                parts.append(f"mount_arm={s.p2_mount_arm}")
+            if s.p2_cleanup_last:
+                c = s.p2_cleanup_last
+                parts.append(
+                    f"cleanup(p={c['planted']},e={c['emulated']},arm={c['armed']},"
+                    f"ct={c['contested']},fg={c['foreign']},rr={c['rearm_race']},"
+                    f"err={c['arm_err']},fail={c['last_fail']})"
+                )
+            if s.p2_temp_unmount_arms:
+                parts.append(f"temp_arms={s.p2_temp_unmount_arms}")
+            if s.p2_kms_parked_reattach:
+                parts.append(f"kms_reattach={s.p2_kms_parked_reattach}")
+            if s.s3_orig_captured:
+                parts.append(f"s3_orig={s.s3_orig_captured}")
+            out.append(f"  p2: {' '.join(parts)}")
         for finding in s.findings:
             out.append(
                 f"  [!] {finding['code']} ({finding['issue_hint']}): {finding['detail']}"
