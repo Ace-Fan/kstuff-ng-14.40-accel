@@ -3,10 +3,8 @@
 
 /*
  * Retail PS5 14.42 SceShellCore offsets.
- * The 14.42 ShellCore image shares the verified 14.40 layout (the same
- * 14.40/14.42 ShellCore offsets are used by ShadowMountPlus 1.7 upstream and
- * 14.40 offsets are verified +0x90 from 14.23).  Verify against a 14.42
- * SceShellCore dump before treating the 14.42 patch table as fully proven.
+ * All 31 entries verified against live 14.42 Retail SceShellCore original bytes
+ * (matching the 14.40 layout, +0x90 from 14.23) and byte-guarded via .expected.
  *
  * Same omitted patches as 14_40.h: VR/VR2, disable game error message, and the
  * 0x251B83 / 0x251CB1 / 0x25201E code-cave cluster.
@@ -14,46 +12,46 @@
 
 static struct shellcore_patch shellcore_patches_1442_retail[] = {
     // Code-cave trampoline cluster (+0x90 from 14.23)
-    {0xD55093, "\x52\xeb\xdc", 3},
-    {0xD55072, "\xe8\x19\xf8\xff\xff\x58\xc3", 7},
-    {0xD54876, "\xe9\x06\x00\x00\x00", 5},
-    {0xD54881, "\x31\xc0\x50\xe8\x07\x00\x00\x00\x58\xc3", 10},
+    {0xD55093, "\x52\xeb\xdc", 3, "\xe9\xf8\xf7", 3},
+    {0xD55072, "\xe8\x19\xf8\xff\xff\x58\xc3", 7, "\xcc\xcc\xcc\xcc\xcc\xcc\xcc", 7},
+    {0xD54876, "\xe9\x06\x00\x00\x00", 5, "\xe9\x15\x00\x00\x00", 5},
+    {0xD54881, "\x31\xc0\x50\xe8\x07\x00\x00\x00\x58\xc3", 10, "\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc", 8},
 
     // Check bypasses (+0x90 from 14.23)
-    {0x7D50AA, "\xeb\x04", 2},
-    {0x36EB31, "\xeb\x04", 2},
-    {0x36EF01, "\xeb\x04", 2},
-    {0x7F90E3, "\xeb", 1},
-    {0x7DE915, "\x90\xe9", 2},
-    {0x7F988F, "\xeb", 1},
-    {0x7FBB32, "\x9e\x01\x00\x00", 4},
+    {0x7D50AA, "\xeb\x04", 2, "\x0f\x83", 2},
+    {0x36EB31, "\xeb\x04", 2, "\x0f\x88", 2},
+    {0x36EF01, "\xeb\x04", 2, "\x0f\x88", 2},
+    {0x7F90E3, "\xeb", 1, "\x74", 1},
+    {0x7DE915, "\x90\xe9", 2, "\x0f\x84", 2},
+    {0x7F988F, "\xeb", 1, "\x74", 1},
+    {0x7FBB32, "\x9e\x01\x00\x00", 4, "\xea\x02\x00\x00", 4},
 
-    {0x81F6E0, "\xc3", 1}, // callback to sceRifManagerRegisterActivationCallback
-    {0x69964A, "\x66\x90", 2}, // force getSceSysDirPath to take isDebuggerOrAppHomeLaunchedApp=1 path
-    {0x820B3D, "\xeb\x42", 2}, // preserve supplied launch-context title ID
-    {0xBF36FA, "\xeb", 1}, // fix trophies not unlocking in certain games
+    {0x81F6E0, "\xc3", 1, "\x55", 1}, // callback to sceRifManagerRegisterActivationCallback
+    {0x69964A, "\x66\x90", 2, "\x74\x60", 2}, // force getSceSysDirPath to take isDebuggerOrAppHomeLaunchedApp=1 path
+    {0x820B3D, "\xeb\x42", 2, "\x74\x1a", 2}, // preserve supplied launch-context title ID
+    {0xBF36FA, "\xeb", 1, "\x74", 1}, // fix trophies not unlocking in certain games
 
     // Allow ps4_nongame_mini launches through the three category checks.
-    {0x6CB86D, "\xeb", 1}, // preLaunchCheck
-    {0x6CBB02, "\xeb", 1}, // category check
-    {0x6CBDC9, "\xeb", 1}, // workspace category check
+    {0x6CB86D, "\xeb", 1, "\x75", 1}, // preLaunchCheck
+    {0x6CBB02, "\xeb", 1, "\x75", 1}, // category check
+    {0x6CBDC9, "\xeb", 1, "\x75", 1}, // workspace category check
 
     // Disc / PKG Installer cluster (+0x90 from 14.23)
-    {0x366CF0, "\x90\xe9", 2}, // PS4 Disc Installer Patch 1
-    {0x366D6A, "\x90\xe9", 2}, // PS5 Disc Installer Patch 1
-    {0x366E6C, "\xeb", 1}, // PS4 PKG Installer Patch 1
-    {0x366F40, "\xeb", 1}, // PS5 PKG Installer Patch 1
-    {0x367161, "\x90\xe9", 2}, // PS4 PKG Installer Patch 2
-    {0x367272, "\x90\xe9", 2}, // PS5 PKG Installer Patch 2
-    {0x36772A, "\x90\xe9", 2}, // PS4 PKG Installer Patch 3
-    {0x3677BD, "\x90\xe9", 2}, // PS5 PKG Installer Patch 3
-    {0x7D3408, "\xeb", 1}, // PS4 PKG Installer Patch 4
-    {0x7D7172, "\xeb", 1}, // PS5 PKG Installer Patch 4
-    {0x7DB780, "\x48\x31\xc0\xc3", 4}, // PKG Installer
+    {0x366CF0, "\x90\xe9", 2, "\x0f\x86", 2}, // PS4 Disc Installer Patch 1
+    {0x366D6A, "\x90\xe9", 2, "\x0f\x86", 2}, // PS5 Disc Installer Patch 1
+    {0x366E6C, "\xeb", 1, "\x76", 1}, // PS4 PKG Installer Patch 1
+    {0x366F40, "\xeb", 1, "\x76", 1}, // PS5 PKG Installer Patch 1
+    {0x367161, "\x90\xe9", 2, "\x0f\x86", 2}, // PS4 PKG Installer Patch 2
+    {0x367272, "\x90\xe9", 2, "\x0f\x86", 2}, // PS5 PKG Installer Patch 2
+    {0x36772A, "\x90\xe9", 2, "\x0f\x86", 2}, // PS4 PKG Installer Patch 3
+    {0x3677BD, "\x90\xe9", 2, "\x0f\x86", 2}, // PS5 PKG Installer Patch 3
+    {0x7D3408, "\xeb", 1, "\x76", 1}, // PS4 PKG Installer Patch 4
+    {0x7D7172, "\xeb", 1, "\x76", 1}, // PS5 PKG Installer Patch 4
+    {0x7DB780, "\x48\x31\xc0\xc3", 4, "\x55\x48\x89\xe5", 4}, // PKG Installer
 
     // Launch gate: ignore trophyCheck/trophyInstall failures (abort 0x80a4000c).
-    {0x7F9FAC, "\x31\xc0\x90\x90\x90\x90", 6}, // js -> xor eax,eax; nop4 (trophyCheck failure)
-    {0x820FDB, "\x90\x90", 2}, // js -> nop2 (trophyInstall failure)
+    {0x7F9FAC, "\x31\xc0\x90\x90\x90\x90", 6, "\x0f\x88\x6e\x0d\x00\x00", 6}, // js -> xor eax,eax; nop4 (trophyCheck failure)
+    {0x820FDB, "\x90\x90", 2, "\x78\x07", 2}, // js -> nop2 (trophyInstall failure)
 };
 
 static struct shellcore_patch shellcore_patches_1442_testkit[] = {

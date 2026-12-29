@@ -28,6 +28,10 @@ struct shellcore_scan_state {
     int rif_ioctl_found;
     uint64_t rif_ioctl_site;
     int rif_ioctl_matches;
+
+    int rif_ioctl_1400_found;
+    uint64_t rif_ioctl_1400_site;
+    int rif_ioctl_1400_matches;
 };
 
 /* Scan one contiguous sliding window buf[0..total) covering text offsets

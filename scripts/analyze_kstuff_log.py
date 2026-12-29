@@ -94,6 +94,7 @@ _RE_P2_CLEANUP_CONTESTED = re.compile(r"P2 cleanup contested\s+(word=0x[0-9a-fA-
 _RE_P2_CLEANUP_FOREIGN = re.compile(r"P2 cleanup foreign\s+(td=[0-9a-fA-F]+.*)")
 _RE_P2_KMS_REATTACH_LINE = re.compile(r"P2 idx parked-reattach\s+(waiters=0x[0-9a-fA-F]+)")
 _RE_S3_PATCH_ORIG = re.compile(r"DIAG S3 patch \d+ off=0x[0-9a-fA-F]+ sz=\d+ orig=([0-9a-fA-F]{2,})(?:\s|$)")
+_RE_RIF_IOCTL_SKIPPED = re.compile(r"DIAG RIF ioctl result bypass skipped:\s*(.+)$")
 
 
 @dataclass
@@ -365,11 +366,22 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
             }
         if m := _RE_VERIFY_XO.search(line):
             n_val = int(m.group(2))
+            v_int = int(m.group(3), 16)
             v_hex = f"0x{m.group(3).lower()}"
-            if v_hex not in report.p3_verify_xo_values:
-                report.p3_verify_xo_values.append(v_hex)
-            if n_val == 65535:
+            # Only flag n=65535 when word8 is actually PS5 XO-eligible
+            # (matching fself_p3_deny_xo: ((w>>8)&0xf)+((w>>20)&0xf00) in {0x101, 0x102}).
+            xo_kind = ((v_int >> 8) & 0xF) + ((v_int >> 20) & 0xF00)
+            if n_val == 65535 and xo_kind in (0x101, 0x102):
                 report.p3_verify_xo_unlisted += 1
+                if v_hex not in report.p3_verify_xo_values:
+                    report.p3_verify_xo_values.append(v_hex)
+        if m := _RE_RIF_IOCTL_SKIPPED.search(line):
+            _add_finding(
+                report,
+                "rif_ioctl_bypass_skipped",
+                "ShellCore RIF ioctl scan",
+                f"DIAG RIF ioctl result bypass skipped: {m.group(1).strip()}",
+            )
         if m := _RE_P3_WATCH.search(line):
             report.p3_watch_stuck = max(report.p3_watch_stuck, int(m.group(1)))
             report.p3_watch_strands = max(report.p3_watch_strands, int(m.group(2)))

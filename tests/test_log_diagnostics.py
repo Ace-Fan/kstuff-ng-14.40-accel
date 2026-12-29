@@ -80,7 +80,7 @@ class LogDiagnosticsTests(unittest.TestCase):
         sample = [
             "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff3333",
             "1.1 kstuff-ng: DIAG fwver=0x1423; entering CFI/int3-hook setup",
-            "2.0 kstuff-k: #10 P3 verify xo id=2 n=65535 v=0x101",
+            "2.0 kstuff-k: #10 P3 verify xo id=2 n=65535 v=0x10000101",
             "3.0 sceRifManagerStoreRif() ret = 80870003",
             "4.0 sceRifManagerEntitlementStat() ret = 80e90004",
             "5.0 [0]verify_ppr_sblock_100() line=1154 verify error=0x800f0a02->EICV!",
@@ -245,6 +245,21 @@ class LogDiagnosticsTests(unittest.TestCase):
         self.assertIn("mount_arm=0", rendered)
         self.assertIn("s3_orig=1", rendered)
         self.assertIn("temp_arms=3", rendered)
+
+    def test_xo_non_eligible_not_flagged_and_rif_ioctl_skipped_detected(self) -> None:
+        sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff9999",
+            "1.1 kstuff-ng: DIAG fwver=0x1442; entering CFI/int3-hook setup",
+            "1.2 kstuff-ng: DIAG RIF ioctl result bypass skipped: default=0 alt=2",
+            "2.0 kstuff-k: #10 P3 verify xo id=2 n=65535 v=0x101",
+            "2.1 kstuff-k: #11 P3 verify xo id=2 n=11 v=0x10000101",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, sample)
+        codes = {f["code"] for f in report.findings}
+        self.assertNotIn("p3_xo_unlisted", codes)
+        self.assertIn("rif_ioctl_bypass_skipped", codes)
+        self.assertEqual(report.p3_verify_xo_unlisted, 0)
+        self.assertEqual(report.p3_verify_xo_values, [])
 
 
 if __name__ == "__main__":
