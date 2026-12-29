@@ -59,6 +59,14 @@ kstuff-ng  ->  shadowmountplus  ->  nanodns  ->  ftpsrv
 
 This is a startup-order recommendation for that combination, not a list of build dependencies.
 
+### PS5 Payload Manager source URL
+
+To receive `kstuff-ng-p2k` updates directly inside [PS5 Payload Manager](https://github.com/itsPLK/ps5-payload-manager), open **Settings -> Manage Sources -> Add Source** and paste:
+
+```text
+https://github.com/Pharaoh2k/kstuff-ng-p2k/releases/latest/download/repo.json
+```
+
 <details>
 <summary><strong>Verify your download on Windows</strong></summary>
 
