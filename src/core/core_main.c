@@ -1882,8 +1882,35 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
         if(lock_shellcore_range(pid, shellcore_base + patches[i].offset,
                                 patches[i].sz, &locked))
             return -1;
-        klog_printf("kstuff-ng: DIAG S3 patch %lu off=0x%lx sz=%lu\n", (unsigned long)i,
-            (unsigned long)patches[i].offset, (unsigned long)patches[i].sz); diag_settle(60000);
+        if(!patches[i].expected)
+        {
+            unsigned char orig[8] = {0};
+            size_t snap_sz = patches[i].sz < sizeof(orig) ? patches[i].sz : sizeof(orig);
+            if(!phys_copyout(orig, shellcore_base + patches[i].offset,
+                             snap_sz, dmap, cr3))
+            {
+                char hex[sizeof(orig) * 2 + 1];
+                static const char digits[] = "0123456789abcdef";
+                for(size_t b = 0; b < snap_sz; b++)
+                {
+                    hex[b * 2] = digits[orig[b] >> 4];
+                    hex[b * 2 + 1] = digits[orig[b] & 0xf];
+                }
+                hex[snap_sz * 2] = '\0';
+                klog_printf("kstuff-ng: DIAG S3 patch %lu off=0x%lx sz=%lu orig=%s\n", (unsigned long)i,
+                    (unsigned long)patches[i].offset, (unsigned long)patches[i].sz, hex);
+            }
+            else
+                klog_printf("kstuff-ng: DIAG S3 patch %lu off=0x%lx sz=%lu orig=err\n", (unsigned long)i,
+                    (unsigned long)patches[i].offset, (unsigned long)patches[i].sz);
+            diag_settle(60000);
+        }
+        else
+        {
+            klog_printf("kstuff-ng: DIAG S3 patch %lu off=0x%lx sz=%lu\n", (unsigned long)i,
+                (unsigned long)patches[i].offset, (unsigned long)patches[i].sz);
+            diag_settle(60000);
+        }
         if(phys_copyin(shellcore_base + patches[i].offset, patches[i].data, patches[i].sz, dmap, cr3))
             return -1;
     }

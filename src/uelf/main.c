@@ -299,9 +299,9 @@ static int try_handle_gp_probe(uint64_t* regs)
         return 1;
 #endif
 #if KSTUFF_FPKG_P2
-    // Per-scope cleanup-mutex plants (encoding scope slot in bits 8..10) must win over any stale kms/lock tag left in r13/rcx.
+    // Per-scope cleanup-mutex plants (encoding scope slot in bits 8..10; mask mtx flag bits 0..2 too) must win over any stale kms/lock tag left in r13/rcx.
     for(int i = 0; i <= R15; i++)
-        if((regs[i] & ~KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK) == KSTUFF_CLEANUP_MTX_POISON)
+        if((regs[i] & ~(KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK | 0x7ull)) == KSTUFF_CLEANUP_MTX_POISON)
             return fpkg_p2_handle_cleanup_gp(regs, i);
 #endif
     int reg = -1;
