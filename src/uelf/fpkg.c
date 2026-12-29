@@ -2715,8 +2715,14 @@ int fpkg_p2_handle_gc_gp(uint64_t* regs, int reg)
             fpkg_p2_cleanup_fail(failure);
         fpkg_p2_disarm_scope(scope, FPKG_P2_LOCK_GC);
     }
+    int matched = -1;
+    for(int i = 0; i < SHARED_FPKG_GC_LOCKS; i++)
+        if(regs[RBX] == fpkg_p2_gc_lock(i))
+            matched = i;
     for(int i = 0; i < SHARED_FPKG_GC_LOCKS; i++)
     {
+        if(matched >= 0 && i != matched)
+            continue;
         fpkg_p2_restore_sx(__atomic_load_n(&shared_area.fpkg_keyed.gc_word_pa[i], __ATOMIC_ACQUIRE),
                            KSTUFF_GC_LOCK_POISON, 0);
         if(!cleaning)
