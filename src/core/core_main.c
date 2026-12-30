@@ -3375,6 +3375,16 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
                         (unsigned long)kread8(kms + 0xa0), (unsigned long)kread8(kms + 0xa8));
         else
             klog_printf("kstuff-ng: DIAG FPKG P2 index lock not found; get/put index hooks off\n");
+        // The keyed FPKG table lives behind the a53io globals; publish kdata for
+        // the UELF side only on a kernel whose layout is known.
+        if(FPKG_KEYTAB_FIRMWARE_SUPPORTED(fwver) && get_kit_type() == KIT_RETAIL)
+        {
+            uint64_t keyed_kdata = shared_area_kernel
+                + __builtin_offsetof(struct shared_area_layout, fpkg_keyed.kdata);
+            uint64_t base = kdata_base;
+            if(copyin(keyed_kdata, &base, 8) != 8)
+                klog_printf("kstuff-ng: DIAG FPKG P2 key table publish failed; encrypted FPKGs off\n");
+        }
 #else
         if(lock && word == 1 && copyin(gp_lock, &lock, 8) == 8 && copyin(lock + 0x18, &poison, 8) == 8)
             klog_printf("kstuff-ng: DIAG GP probe armed on SblPfs:sx 0x%lx\n", (unsigned long)lock);

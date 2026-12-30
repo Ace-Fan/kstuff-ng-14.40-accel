@@ -832,18 +832,28 @@ int control_fpkg_plaintext_request(uint64_t magic, uint64_t mode,
         || arg3 != KSTUFF_FPKG_CONTROL_READY_TOKEN
         || arg1 != 0
         || (arg2 & ~(KSTUFF_FPKG_READY_ENABLE |
-                       KSTUFF_FPKG_READY_RESET_TRANSIENT))
-        || ((arg2 & KSTUFF_FPKG_READY_RESET_TRANSIENT)
+                       KSTUFF_FPKG_READY_RESET_TRANSIENT |
+                       KSTUFF_FPKG_READY_KEYED))
+        || ((arg2 & (KSTUFF_FPKG_READY_RESET_TRANSIENT |
+                     KSTUFF_FPKG_READY_KEYED))
             && !(arg2 & KSTUFF_FPKG_READY_ENABLE)))
             return EINVAL;
         if(!(arg2 & KSTUFF_FPKG_READY_ENABLE))
         {
+            __atomic_store_n(&shared_area.fpkg_keyed.ready, 0,
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&shared_area.fpkg_keyed.refused, 0,
+                             __ATOMIC_RELEASE);
             __atomic_store_n(&shared_area.fpkg_a53_patch_ready, 0,
                              __ATOMIC_RELEASE);
             return 0;
         }
         if(arg2 & KSTUFF_FPKG_READY_RESET_TRANSIENT)
             reset_fpkg_transient_state();
+        __atomic_store_n(&shared_area.fpkg_keyed.ready,
+                         (arg2 & KSTUFF_FPKG_READY_KEYED)
+                         && shared_area.fpkg_keyed.kdata ? 1 : 0,
+                         __ATOMIC_RELEASE);
         __atomic_store_n(&shared_area.fpkg_a53_patch_ready, 1,
                          __ATOMIC_RELEASE);
         return 0;
