@@ -30,7 +30,7 @@
 
 ## p2k accel fork: faster 14.20–14.42 FPKG load
 
-This branch (`accel`) is `Pharaoh2k/kstuff-ng-p2k` `main` (synced to `7a707b8` / v1.06.2, which merges upstream EchoStretch `60a5937` and its 14.xx FPKG perf series: stock alias window reuse, polled race/worker replies, merged exec+dispatch PTE readback, dropped redundant test race, trimmed readback windows, configurable race copy size) plus a small accel layer. Where upstream already has an equivalent or newer optimization, upstream's version is used; the accel layer only keeps:
+This branch (`accel`) is `Pharaoh2k/kstuff-ng-p2k` `main` (synced to `747e7c4` / v1.06.3, which merges upstream EchoStretch `8f87ebe` and its 14.xx FPKG perf series — stock alias window reuse, polled race/worker replies, merged exec+dispatch PTE readback, dropped redundant test race, trimmed readback windows, configurable race copy size — plus encrypted FPKG / license / key hooks (`fpkg_key_hook.S`, `fpkg_license.c`, `uelf/fpkg_keyed.c`), alias-1423 race copy escalation to `KSTUFF_ALIAS_RACE_COPY_SIZE`, `alias_1423_install_gate()` returning `FPKG_PATCH_*`, `g_alias_worker_mapped`, `KSTUFF_GC_LOCK_POISON` fix and payload-manager CI workflow) plus a small accel layer. Where upstream already has an equivalent or newer optimization, upstream's version is used; the accel layer only keeps:
 
 1. **Turbo build** (`KSTUFF_SKIP_RACE_VERIFY=1`, default `0`): skips the post-race merged PTE readback and gate readback. The worker's own record readback, dispatch-window restore readback and the nonce/marker/status/index/verified/publications reply checks stay enforced.
 2. **Timing log** (diagnostic only, `KSTUFF_P3_FILE_LOG=1` for the file side): P3 file/klog writers start at `main()` entry and the install path emits `DIAG ALIAS phase=...`, `DIAG RACE spin_off=... copy=... consumed=... consumed_ms=...` and `DIAG INSTALL result=... total_ms=...` into `/data/kstuff_p3.log`.
@@ -51,7 +51,7 @@ make -j8 KSTUFF_P3_FILE_LOG=1 KSTUFF_SKIP_RACE_VERIFY=0 \
 # add KSTUFF_ALIAS_RACE_COPY_SIZE=0x2000
 ```
 
-Hardware status: tested on a retail PS5 (14.40) on 2026-12-29. Stable build: autoload 8/8 completed, `kstuff.elf` resident, ftpsrv/web-file up, alive ≥60 s after install; `DIAG INSTALL result=0 total_ms=7980` (copy=0x171140, 3 alias races ≈1.88 s each). No host `__memcpy_chk` import. Turbo and rest-mode wake were not re-tested for this synced build. The previous pre-sync `p2k-accel-v1.06` release (install `6745 / 7350 / 7583 ms` cold/reloads, `6662 ms` on standby→wake, all readbacks `*_ok=1`) is tagged [`p2k-accel-v1.06`](https://github.com/Ace-Fan/kstuff-ng-14.40-accel/releases/tag/p2k-accel-v1.06).
+Hardware status: the previous sync build (`7a707b8` / v1.06.2) was tested on a retail PS5 (14.40) on 2026-12-29. Stable build: autoload 8/8 completed, `kstuff.elf` resident, ftpsrv/web-file up, alive ≥60 s after install; `DIAG INSTALL result=0 total_ms=7980` (copy=0x171140, 3 alias races ≈1.88 s each). No host `__memcpy_chk` import. The `sync2` (`747e7c4` / v1.06.3) stable/turbo builds have not been run on hardware yet. Turbo and rest-mode wake were not re-tested for the synced builds. The previous pre-sync `p2k-accel-v1.06` release (install `6745 / 7350 / 7583 ms` cold/reloads, `6662 ms` on standby→wake, all readbacks `*_ok=1`) is tagged [`p2k-accel-v1.06`](https://github.com/Ace-Fan/kstuff-ng-14.40-accel/releases/tag/p2k-accel-v1.06).
 
 ## What it does
 
