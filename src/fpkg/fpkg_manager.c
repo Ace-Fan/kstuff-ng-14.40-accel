@@ -88,6 +88,8 @@ __asm__(".text\n"
 
 static pthread_mutex_t g_fpkg_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_patch_installed;
+/* Whether the last install also verified the A53 key hook for encrypted FPKGs. */
+static int g_key_hook_verified;
 static int g_fpkg_reboot_required;
 static pthread_t g_power_monitor_thread;
 static int g_power_monitor_started;
@@ -171,6 +173,8 @@ static int publish_ready(int ready)
     if(resolve_fpkg_kekcall_target())
         return -1;
     uint64_t ready_flags = ready ? KSTUFF_FPKG_READY_ENABLE : 0;
+    if(ready && g_key_hook_verified)
+        ready_flags |= KSTUFF_FPKG_READY_KEYED;
     return fpkg_kekcall(KSTUFF_FPKG_CONTROL_MAGIC,
                        KSTUFF_FPKG_CONTROL_PATCH_READY,
                        KSTUFF_FPKG_PROTOCOL_VERSION,
@@ -692,6 +696,12 @@ static int run_install_locked(void)
         const uint64_t diag_ms = diag_ns > 0 ? (uint64_t)(diag_ns / 1000000LL) : 0;
         klog_printf("kstuff-ng: DIAG INSTALL result=%d total_ms=%lu\n",
                     result, (unsigned long)diag_ms);
+    }
+    g_key_hook_verified = result == FPKG_PATCH_SUCCESS_KEYED;
+    if(g_key_hook_verified)
+    {
+        klog_printf("kstuff-ng: fpkg: A53 key hook for encrypted FPKGs verified\n");
+        result = FPKG_PATCH_SUCCESS;
     }
     a53_transport_shutdown();
     kstuff_krw_unlock();
