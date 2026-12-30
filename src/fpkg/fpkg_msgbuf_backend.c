@@ -170,16 +170,13 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
     }
     const int l2_buf_ok = (buf_desc & ~ALIAS_1423_UXN_BIT) == 0x78000741ULL;
     const int l2_test_stock = (test_desc & ~ALIAS_1423_UXN_BIT) == ALIAS_1423_STOCK_TEST;
-    const int l2_test_rw = test_desc == ALIAS_1423_TEST_DESC;
     const int l2_stock = l2_buf_ok && l2_test_stock &&
         (exec_desc & ~ALIAS_1423_UXN_BIT) == ALIAS_1423_STOCK_EXEC;
-    /* Non-S3 revalidation (e.g. FPKG_SUSPEND_CANCEL, Connected Standby without
-     * A53 reset, or state_changed retry) leaves our alias PTEs in place while
-     * the worker already restored the stock dispatch table. Recognize that
-     * state (with L2[0x1C8] still stock, or writable if an older build ran)
-     * and skip the L2 races instead of failing with not-stock. */
+    /* A second worker run in the same boot leaves the exec/dispatch aliases in
+     * place while the test slot (L2[0x1C8]) was clobbered by the first race.
+     * The installed exec and dispatch entries are the proof we need; the test
+     * slot is not used by the second run. */
     const int l2_already_installed = l2_buf_ok &&
-        (l2_test_stock || l2_test_rw) &&
         exec_desc == ALIAS_1423_EXEC_DESC &&
         disp_desc == ALIAS_1423_L2_DISP_DESC;
     if (!l2_stock && !l2_already_installed) {
