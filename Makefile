@@ -207,9 +207,10 @@ modules:
 
 BEARSSL_LIB := $(BEARSSL)/build/libbearssl.a
 kstuff.elf: $(BEARSSL_LIB)
-# private: otherwise $(BUILD_CONFIG) could record this flag and force a rebuild.
-src/fpkg/fpkg_license.o: private CPPFLAGS += -iquote $(MODULE)
-src/fpkg/fpkg_license.o: | modules
+# macOS make 3.81 has no target-specific `private`: use an explicit rule so
+# -iquote $(MODULE) is not recorded in $(BUILD_CONFIG) and does not force rebuilds.
+src/fpkg/fpkg_license.o: src/fpkg/fpkg_license.c $(BUILD_CONFIG) | modules
+	$(CC) $(CPPFLAGS) -iquote $(MODULE) $(CFLAGS) -c -o $@ $<
 BEARSSL_CC  := $(HOSTCC) -nostdlib -nostdinc -isystem $(BSD_HDRS) -O3 -march=znver2 -g \
                 -ffreestanding -fno-stack-protector -ffunction-sections -fdata-sections -fvisibility=hidden \
                 -include "$(abspath $(MODULE)/overrides.h)"
