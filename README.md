@@ -115,8 +115,16 @@ for this sync are in `dist/`:
     `g_alias_worker_mapped`, `KSTUFF_GC_LOCK_POISON` fix, payload-manager CI workflow.
   - Conflict resolution kept upstream as the base and re-applied the accel layer (turbo skip,
     P3 `DIAG` lines, prewarm/prefetch, `KSTUFF_ALIAS_RACE_COPY_SIZE` override).
-  - `sync2` builds have **not** been run on retail hardware yet; the hardware timings below are
-    from the previous `sync` builds (2026-12-29).
+  - `sync2` stable builds were verified on retail 14.40 hardware on 2026-12-30 (cold boot,
+    autoload 8/8, `kstuff.elf` resident, ≥60 s stable, slot meta checksum matched, fresh
+    `/data/kstuff_p3.log` session):
+    - `main` (`138d4f1b…`): `DIAG INSTALL result=0 total_ms=1411` — A53 prewarm 1.07 s +
+      alias-1423 prefetch (0.24 s), 3 alias races at `copy=0x20000` (≈162 ms each).
+    - `v106-accel` (`a7b7002d…`): `total_ms=8004`, 3 alias races at `copy=0x171140` (≈1.88 s each).
+    - `p2k-accel` (`aa9df865…`): `total_ms=3695`, `result=1` (`FPKG_PATCH_SUCCESS_KEYED`,
+      encrypted-FPKG key hook verified), 3 alias races at `copy=0x20000` (≈163 ms each) plus one
+      keyed verification race.
+    - Turbo and standby→wake were not re-tested for `sync2`.
 - `v106-accel` and `p2k-accel` were synced to their upstreams, built (stable/turbo, no
   `__memcpy_chk`) and their stable builds were run on a retail 14.40 PS5 on 2026-12-29:
   autoload 8/8 done, `kstuff.elf` resident, ≥60 s stable, `DIAG INSTALL result=0`
