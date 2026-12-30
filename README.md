@@ -51,7 +51,7 @@ make -j8 KSTUFF_P3_FILE_LOG=1 KSTUFF_SKIP_RACE_VERIFY=0 \
 # add KSTUFF_ALIAS_RACE_COPY_SIZE=0x2000
 ```
 
-Hardware status: the previous sync build (`7a707b8` / v1.06.2) was tested on a retail PS5 (14.40) on 2026-12-29. Stable build: autoload 8/8 completed, `kstuff.elf` resident, ftpsrv/web-file up, alive ≥60 s after install; `DIAG INSTALL result=0 total_ms=7980` (copy=0x171140, 3 alias races ≈1.88 s each). No host `__memcpy_chk` import. The `sync2` (`747e7c4` / v1.06.3) stable/turbo builds have not been run on hardware yet. Turbo and rest-mode wake were not re-tested for the synced builds. The previous pre-sync `p2k-accel-v1.06` release (install `6745 / 7350 / 7583 ms` cold/reloads, `6662 ms` on standby→wake, all readbacks `*_ok=1`) is tagged [`p2k-accel-v1.06`](https://github.com/Ace-Fan/kstuff-ng-14.40-accel/releases/tag/p2k-accel-v1.06).
+Hardware status: the `sync2` (`747e7c4` / v1.06.3) stable build was tested on a retail PS5 (14.40) on 2026-12-30. Autoload 8/8 completed, `kstuff.elf` resident, ftpsrv/web-file up, alive ≥60 s after install, slot meta checksum matched; `DIAG INSTALL result=1 total_ms=3695` (`result=1` is `FPKG_PATCH_SUCCESS_KEYED`: install succeeded and the encrypted-FPKG A53 key hook was verified; 3 alias races at copy=0x20000 ≈163 ms each plus one keyed verification race). No host `__memcpy_chk` import. Turbo and rest-mode wake were not re-tested. The previous `sync` build (`7a707b8` / v1.06.2) measured `total_ms=7980` on 2026-12-29. The pre-sync `p2k-accel-v1.06` release (install `6745 / 7350 / 7583 ms` cold/reloads, `6662 ms` on standby→wake, all readbacks `*_ok=1`) is tagged [`p2k-accel-v1.06`](https://github.com/Ace-Fan/kstuff-ng-14.40-accel/releases/tag/p2k-accel-v1.06).
 
 ## What it does
 
