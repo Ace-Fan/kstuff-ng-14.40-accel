@@ -185,11 +185,12 @@ static int publish_ready(int ready)
          ? 0 : -1;
 }
 
-static int query_plaintext_fpkg_count(uint64_t *count)
+/* The retained mounts and the NO_SLEEP flag. */
+static int query_fpkg_mounts(uint64_t *active)
 {
     uint64_t result;
 
-    if(!count)
+    if(!active)
         return -1;
     if(resolve_fpkg_kekcall_target())
         return -1;
@@ -201,7 +202,16 @@ static int query_plaintext_fpkg_count(uint64_t *count)
                          KSTUFF_FPKG_CONTROL_KEKCALL);
     if(result == UINT64_MAX)
         return -1;
-    *count = result;
+    *active = result;
+    return 0;
+}
+
+static int query_plaintext_fpkg_count(uint64_t *count)
+{
+    uint64_t active;
+    if(query_fpkg_mounts(&active))
+        return -1;
+    *count = active & KSTUFF_FPKG_ACTIVE_COUNT_MASK;
     return 0;
 }
 
@@ -568,11 +578,24 @@ static int prepare_suspend_contexts(struct power_monitor_state *monitor)
        monitor->early_resume_failed || fpkg_manager_suspend())
         return -1;
     monitor->gate_closed = 1;
-    if(query_plaintext_fpkg_count(&count))
+    uint64_t active = 0;
+    if(query_fpkg_mounts(&active))
     {
-        klog_printf("kstuff-ng: fpkg-resume: cannot query plaintext mounts before sleep\n");
+        klog_printf("kstuff-ng: fpkg-resume: cannot query FPKG mounts before sleep\n");
         return -1;
     }
+    if(active & KSTUFF_FPKG_ACTIVE_NO_SLEEP)
+    {
+        static int keyed_sleep_logged;
+        if(!keyed_sleep_logged)
+        {
+            keyed_sleep_logged = 1;
+            klog_printf("kstuff-ng: fpkg-resume: keyed FPKG mounted or failed; rest mode is off until reboot\n");
+            notify("A keyed FPKG is mounted or failed to mount. Rest mode is off until you reboot.");
+        }
+        return -1;
+    }
+    count = active & KSTUFF_FPKG_ACTIVE_COUNT_MASK;
     if(!count)
         return 0;
     if(count > KSTUFF_FPKG_RESUME_MAX_CONTEXTS)
@@ -1395,14 +1418,22 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
     if(request == FPKG_SUSPEND_CANCEL)
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
     monitor->await_resume_request = 0;
-    uint64_t count = 0;
-    if(query_plaintext_fpkg_count(&count))
+    uint64_t count = 0, active = 0;
+    if(query_fpkg_mounts(&active))
     {
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
         monitor->await_resume_request = 1;
         complete_resume_gate_request(monitor, 0);
         return;
     }
+    if(active & KSTUFF_FPKG_ACTIVE_NO_SLEEP)
+    {
+        monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
+        monitor->await_resume_request = 1;
+        complete_resume_gate_request(monitor, 0);
+        return;
+    }
+    count = active & KSTUFF_FPKG_ACTIVE_COUNT_MASK;
     monitor->no_retained_mounts = !count && request == FPKG_RESUME_REQUEST;
     if(!count)
     {
