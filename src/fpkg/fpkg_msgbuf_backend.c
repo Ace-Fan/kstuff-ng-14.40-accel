@@ -99,8 +99,11 @@ static uint64_t alias_l2_get_mmu_handler_va(uint32_t firmware) {
 
 static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
                               const struct fpkg_bootstrap_record *records,
-                              uint32_t count) {
+                              uint32_t count,
+                              struct fpkg_bootstrap_result *stopped) {
     extern uint64_t sceKernelReadTsc(void);
+    if (stopped)
+        memset(stopped, 0, sizeof(*stopped));
     enum { REQUEST_SIZE = 0x7A8U, PLAN_SIZE = 0x740U,
            RESTORE_OFF = 0x10U + FPKG_BOOTSTRAP_COUNT * 16U,
            RESPONSE_RESULT_OFF = 0x58U };
@@ -384,10 +387,21 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
                     (unsigned long long)reply.nonce, reply.marker,
                     reply.status, reply.index, reply.verified,
                     reply.publications);
-        if (reply.nonce != nonce || reply.marker != 0xC0DE0001U ||
-            reply.status != 0U || reply.index != FPKG_BOOTSTRAP_COUNT ||
-            reply.verified != FPKG_BOOTSTRAP_COUNT ||
-            reply.publications != 4U) {
+        const struct fpkg_bootstrap_result outcome =
+            fpkg_bootstrap_result_from_worker(&reply);
+        if (reply.nonce != nonce ||
+            !fpkg_bootstrap_result_valid(&outcome, count,
+                                         FPKG_BOOTSTRAP_MSGBUF_TABLE)) {
+            if (stopped) {
+                *stopped = outcome;
+                if (reply.nonce != nonce)
+                    memset(stopped, 0, sizeof(*stopped));
+                klog_printf("kstuff-ng: fpkg: [!] alias-1423 worker stopped: "
+                            "status=%u index=%u verified=%u restored=%u\n",
+                            outcome.status, outcome.index, outcome.verified,
+                            outcome.restored);
+                return FPKG_PATCH_REBOOT_REQUIRED;
+            }
             fpkg_notify_critical(
                 "[!] CRITICAL FPKG: worker invalid (m=0x%08x s=%u i=%u v=%u p=%u); reboot required",
                 reply.marker, reply.status, reply.index, reply.verified,
@@ -398,14 +412,21 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
     }
 }
 
-static int msgbuf_install(void *context,
-                           const struct fpkg_bootstrap_record *records,
-                           uint32_t count) {
+static int msgbuf_run(void *context,
+                      const struct fpkg_bootstrap_record *records,
+                      uint32_t count,
+                      struct fpkg_bootstrap_result *stopped) {
     const struct fpkg_msgbuf_address_profile *profile = context;
     if (!profile || !records ||
         count != FPKG_BOOTSTRAP_RECORD_COUNT)
-        return -1;
-    return alias_install_1423(profile, records, count);
+        return FPKG_PATCH_FAILURE;
+    return alias_install_1423(profile, records, count, stopped);
+}
+
+static int msgbuf_install(void *context,
+                           const struct fpkg_bootstrap_record *records,
+                           uint32_t count) {
+    return msgbuf_run(context, records, count, NULL);
 }
 
 int fpkg_msgbuf_enable(struct fpkg_patch_transport *transport,
@@ -420,6 +441,7 @@ int fpkg_msgbuf_enable(struct fpkg_patch_transport *transport,
         return -1;
     transport->context = (void *)profile;
     transport->install_bootstrap = msgbuf_install;
+    transport->run_bootstrap = msgbuf_run;
     transport->bootstrap_write_backend = 0;
     return 0;
 }
