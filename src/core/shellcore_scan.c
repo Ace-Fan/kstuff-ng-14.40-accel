@@ -134,3 +134,63 @@ void shellcore_scan_window(const unsigned char* buf, size_t tail, size_t total,
         scan_rif_expiry(buf, tail, total, base_off, st);
     scan_rif_ioctl(buf, tail, total, base_off, st);
 }
+
+int shellcore_dlc_diag_layout_for(uint32_t fwver,
+                                  struct dlc_diag_fw_layout* out)
+{
+    if(!out)
+        return 0;
+    memset(out, 0, sizeof(*out));
+
+    switch(fwver)
+    {
+    case 0x1420:
+    case 0x1422:
+    case 0x1423:
+        /* 14.20 / 14.22 / 14.23 retail share identical SceShellCore text layout. */
+        out->sites[DLC_DIAG_HOOK_DISPATCH].candidates[0] = 0x17a0ull;
+        out->sites[DLC_DIAG_HOOK_DISPATCH].candidate_count = 1;
+        out->sites[DLC_DIAG_HOOK_MOUNT].candidates[0] = 0x8040f0ull;
+        out->sites[DLC_DIAG_HOOK_MOUNT].candidate_count = 1;
+        out->sites[DLC_DIAG_HOOK_PKG].candidates[0] = 0x822d60ull;
+        out->sites[DLC_DIAG_HOOK_PKG].candidate_count = 1;
+        out->sites[DLC_DIAG_HOOK_NPENT].candidates[0] = 0x6da20ull;
+        out->sites[DLC_DIAG_HOOK_NPENT].candidate_count = 1;
+        return 1;
+
+    case 0x1440:
+    case 0x1442:
+        /* 14.40 / 14.42 shift the 0x366xxx..0xD55xxx region by +0x90 from 14.23.
+         * Probe both +0x0 and +0x90 for the early IPMI adapters (< 0x366xxx)
+         * and require a unique 16-byte prologue match before installing. */
+        out->sites[DLC_DIAG_HOOK_DISPATCH].candidates[0] = 0x17a0ull;
+        out->sites[DLC_DIAG_HOOK_DISPATCH].candidates[1] = 0x1830ull;
+        out->sites[DLC_DIAG_HOOK_DISPATCH].candidate_count = 2;
+        out->sites[DLC_DIAG_HOOK_MOUNT].candidates[0] = 0x804180ull;
+        out->sites[DLC_DIAG_HOOK_MOUNT].candidate_count = 1;
+        out->sites[DLC_DIAG_HOOK_PKG].candidates[0] = 0x822df0ull;
+        out->sites[DLC_DIAG_HOOK_PKG].candidate_count = 1;
+        out->sites[DLC_DIAG_HOOK_NPENT].candidates[0] = 0x6da20ull;
+        out->sites[DLC_DIAG_HOOK_NPENT].candidates[1] = 0x6dab0ull;
+        out->sites[DLC_DIAG_HOOK_NPENT].candidate_count = 2;
+        return 1;
+
+    case 0x1400:
+    case 0x1410:
+        /* 14.00 / 14.10 shift the 0x7Dxxxx..0x82xxxx region by +0x10 from 14.23. */
+        out->sites[DLC_DIAG_HOOK_DISPATCH].candidates[0] = 0x17a0ull;
+        out->sites[DLC_DIAG_HOOK_DISPATCH].candidates[1] = 0x17b0ull;
+        out->sites[DLC_DIAG_HOOK_DISPATCH].candidate_count = 2;
+        out->sites[DLC_DIAG_HOOK_MOUNT].candidates[0] = 0x804100ull;
+        out->sites[DLC_DIAG_HOOK_MOUNT].candidate_count = 1;
+        out->sites[DLC_DIAG_HOOK_PKG].candidates[0] = 0x822d70ull;
+        out->sites[DLC_DIAG_HOOK_PKG].candidate_count = 1;
+        out->sites[DLC_DIAG_HOOK_NPENT].candidates[0] = 0x6da20ull;
+        out->sites[DLC_DIAG_HOOK_NPENT].candidates[1] = 0x6da30ull;
+        out->sites[DLC_DIAG_HOOK_NPENT].candidate_count = 2;
+        return 1;
+
+    default:
+        return 0;
+    }
+}

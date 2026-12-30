@@ -7,6 +7,12 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      dlc_diag:
+        description: "Also upload a KSTUFF_DLC_DIAG=1 build (ShellCore add-on/entitlement tracer)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -87,6 +93,27 @@ jobs:
           path: |
             dist/kstuff.elf
             dist/kstuff.elf.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build DLC diagnostic payload (KSTUFF_DLC_DIAG=1)
+        if: github.event_name != 'release'
+        run: |
+          make KSTUFF_DLC_DIAG=1 -j"$(nproc)"
+          test -s kstuff.elf
+          readelf -h kstuff.elf | grep -q 'ELF64'
+          mkdir -p dist-dlc-diag
+          cp kstuff.elf dist-dlc-diag/kstuff-dlc-diag.elf
+          (cd dist-dlc-diag && sha256sum kstuff-dlc-diag.elf > kstuff-dlc-diag.elf.sha256)
+
+      - name: Save DLC diagnostic artifact
+        if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.dlc_diag)
+        uses: actions/upload-artifact@v4
+        with:
+          name: kstuff-dlc-diag-elf
+          path: |
+            dist-dlc-diag/kstuff-dlc-diag.elf
+            dist-dlc-diag/kstuff-dlc-diag.elf.sha256
           if-no-files-found: error
           retention-days: 14
 

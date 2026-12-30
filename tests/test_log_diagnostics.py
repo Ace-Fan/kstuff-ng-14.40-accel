@@ -299,6 +299,58 @@ class LogDiagnosticsTests(unittest.TestCase):
         self.assertIn("if(__builtin_expect(!handled && intno == 13, 0))", uelf_main)
         self.assertIn("goto from_userspace;", uelf_main)
 
+    def test_dlc_diag_traces_and_multi_fw_layout(self) -> None:
+        sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff1234",
+            "1.1 kstuff-ng: DIAG fwver=0x1440; entering CFI/int3-hook setup",
+            "1.2 kstuff-ng: dlc diag skip npent fw=0x1440 off=+0x6da20 got=554889e541574156",
+            "1.3 kstuff-ng: dlc diag hooks installed fw=0x1440 active=3/4 disp=+0x17a0 mount=+0x804180 pkg=+0x822df0 npent=+0x0 wrapper=0x880000000 data=0x880004000",
+            "2.0 kstuff-k: #1 t=100 ! fpkg trace stage=20 value=0x10002",
+            "2.1 kstuff-k: #2 t=110 ! fpkg trace stage=22 value=0x1",
+            "2.2 kstuff-k: #3 t=120 ! fpkg trace stage=24 value=0x0",
+            "2.3 kstuff-k: #4 t=130 ! fpkg trace stage=25 value=0x0",
+            "2.4 kstuff-k: #5 t=140 ! fpkg trace stage=23 value=0x0",
+            "2.5 kstuff-k: #6 t=150 ! fpkg trace stage=21 value=0x0",
+            "2.6 kstuff-k: #7 t=160 ! fpkg trace stage=30 value=0x5",
+            "2.7 kstuff-k: #8 t=170 ! fpkg trace stage=31 value=0x80e9000f",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, sample)
+        self.assertIsNotNone(report.dlc_diag_hooks)
+        assert report.dlc_diag_hooks is not None
+        self.assertEqual(report.dlc_diag_hooks["active"], 3)
+        self.assertEqual(report.dlc_diag_hooks["mount"], "0x804180")
+        self.assertEqual(report.dlc_diag_hooks["pkg"], "0x822df0")
+        self.assertEqual(report.dlc_diag_hooks["npent"], "0x0")
+        self.assertEqual(report.dlc_diag_stats["AppContent"]["calls"], 1)
+        self.assertEqual(report.dlc_diag_stats["AppContent"]["returns"], 1)
+        self.assertEqual(report.dlc_diag_stats["NpEntitlementAccess"]["nonzero_returns"], 1)
+        self.assertEqual(report.dlc_diag_stats["NpEntitlementAccess"]["error_codes"], ["0x80e9000f"])
+        self.assertEqual(
+            report.dlc_diag_timeline,
+            [
+                "AddcontMountPkg(0x0) -> 0x0",
+                "MountAddcont(0x1) -> 0x0",
+                "AppContent(0x10002) -> 0x0",
+                "NpEntitlementAccess(0x5) -> 0x80e9000f",
+            ],
+        )
+        codes = {f["code"] for f in report.findings}
+        self.assertIn("dlc_diag_partial_hooks", codes)
+        rendered = analyze_kstuff_log.format_text(Path("dlc.log"), [report])
+        self.assertIn("dlc_diag: hooks=3/4", rendered)
+        self.assertIn("NpEntitlementAccess(0x5) -> 0x80e9000f", rendered)
+
+        skipped_sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff1234",
+            "1.1 kstuff-ng: dlc diag hooks skipped: unsupported ShellCore layout (fw=0x1360 kit=0)",
+        ]
+        skipped_report = analyze_kstuff_log.analyze_session(1, skipped_sample)
+        self.assertIn("dlc_diag_hooks_skipped", {f["code"] for f in skipped_report.findings})
+
+        core_main = (Path(__file__).resolve().parents[1] / "src/core/core_main.c").read_text(encoding="utf-8")
+        self.assertIn("shellcore_dlc_diag_layout_for(fwver, &layout)", core_main)
+        self.assertIn("dlc diag hooks installed ", core_main)
+
 
 if __name__ == "__main__":
     unittest.main()

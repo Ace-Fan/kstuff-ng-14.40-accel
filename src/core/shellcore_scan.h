@@ -40,3 +40,26 @@ struct shellcore_scan_state {
  * guaranteeing zero missed boundary signatures and zero duplicate matches. */
 void shellcore_scan_window(const unsigned char* buf, size_t tail, size_t total,
                            uint64_t base_off, struct shellcore_scan_state* st);
+
+enum {
+    DLC_DIAG_HOOK_DISPATCH = 0,
+    DLC_DIAG_HOOK_MOUNT = 1,
+    DLC_DIAG_HOOK_PKG = 2,
+    DLC_DIAG_HOOK_NPENT = 3,
+    DLC_DIAG_HOOK_COUNT = 4,
+    DLC_DIAG_MAX_CANDIDATES = 2,
+};
+
+struct dlc_diag_site_spec {
+    uint64_t candidates[DLC_DIAG_MAX_CANDIDATES];
+    size_t candidate_count;
+};
+
+struct dlc_diag_fw_layout {
+    struct dlc_diag_site_spec sites[DLC_DIAG_HOOK_COUNT];
+};
+
+/* Populate candidate retail SceShellCore text offsets for the 4 DLC diagnostic
+ * hooks on 14.xx firmwares. Returns 1 if supported, 0 otherwise. */
+int shellcore_dlc_diag_layout_for(uint32_t fwver,
+                                  struct dlc_diag_fw_layout* out);

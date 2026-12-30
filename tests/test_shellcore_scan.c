@@ -302,6 +302,61 @@ int main(void)
         free(img);
     }
 
+    /* 8. Multi-firmware DLC diagnostic ShellCore offset layout table. */
+    {
+        struct dlc_diag_fw_layout lay;
+        assert(shellcore_dlc_diag_layout_for(0x1423, NULL) == 0);
+        assert(shellcore_dlc_diag_layout_for(0x1360, &lay) == 0);
+        assert(shellcore_dlc_diag_layout_for(0x1421, &lay) == 0);
+        assert(shellcore_dlc_diag_layout_for(0x1500, &lay) == 0);
+
+        const uint32_t fws_142x[] = {0x1420, 0x1422, 0x1423};
+        for(size_t i = 0; i < sizeof(fws_142x) / sizeof(fws_142x[0]); i++)
+        {
+            assert(shellcore_dlc_diag_layout_for(fws_142x[i], &lay) == 1);
+            assert(lay.sites[DLC_DIAG_HOOK_DISPATCH].candidate_count == 1);
+            assert(lay.sites[DLC_DIAG_HOOK_DISPATCH].candidates[0] == 0x17a0ull);
+            assert(lay.sites[DLC_DIAG_HOOK_MOUNT].candidate_count == 1);
+            assert(lay.sites[DLC_DIAG_HOOK_MOUNT].candidates[0] == 0x8040f0ull);
+            assert(lay.sites[DLC_DIAG_HOOK_PKG].candidate_count == 1);
+            assert(lay.sites[DLC_DIAG_HOOK_PKG].candidates[0] == 0x822d60ull);
+            assert(lay.sites[DLC_DIAG_HOOK_NPENT].candidate_count == 1);
+            assert(lay.sites[DLC_DIAG_HOOK_NPENT].candidates[0] == 0x6da20ull);
+        }
+
+        const uint32_t fws_144x[] = {0x1440, 0x1442};
+        for(size_t i = 0; i < sizeof(fws_144x) / sizeof(fws_144x[0]); i++)
+        {
+            assert(shellcore_dlc_diag_layout_for(fws_144x[i], &lay) == 1);
+            assert(lay.sites[DLC_DIAG_HOOK_DISPATCH].candidate_count == 2);
+            assert(lay.sites[DLC_DIAG_HOOK_DISPATCH].candidates[0] == 0x17a0ull);
+            assert(lay.sites[DLC_DIAG_HOOK_DISPATCH].candidates[1] == 0x1830ull);
+            assert(lay.sites[DLC_DIAG_HOOK_MOUNT].candidate_count == 1);
+            assert(lay.sites[DLC_DIAG_HOOK_MOUNT].candidates[0] == 0x804180ull);
+            assert(lay.sites[DLC_DIAG_HOOK_PKG].candidate_count == 1);
+            assert(lay.sites[DLC_DIAG_HOOK_PKG].candidates[0] == 0x822df0ull);
+            assert(lay.sites[DLC_DIAG_HOOK_NPENT].candidate_count == 2);
+            assert(lay.sites[DLC_DIAG_HOOK_NPENT].candidates[0] == 0x6da20ull);
+            assert(lay.sites[DLC_DIAG_HOOK_NPENT].candidates[1] == 0x6dab0ull);
+        }
+
+        const uint32_t fws_140x[] = {0x1400, 0x1410};
+        for(size_t i = 0; i < sizeof(fws_140x) / sizeof(fws_140x[0]); i++)
+        {
+            assert(shellcore_dlc_diag_layout_for(fws_140x[i], &lay) == 1);
+            assert(lay.sites[DLC_DIAG_HOOK_DISPATCH].candidate_count == 2);
+            assert(lay.sites[DLC_DIAG_HOOK_DISPATCH].candidates[0] == 0x17a0ull);
+            assert(lay.sites[DLC_DIAG_HOOK_DISPATCH].candidates[1] == 0x17b0ull);
+            assert(lay.sites[DLC_DIAG_HOOK_MOUNT].candidate_count == 1);
+            assert(lay.sites[DLC_DIAG_HOOK_MOUNT].candidates[0] == 0x804100ull);
+            assert(lay.sites[DLC_DIAG_HOOK_PKG].candidate_count == 1);
+            assert(lay.sites[DLC_DIAG_HOOK_PKG].candidates[0] == 0x822d70ull);
+            assert(lay.sites[DLC_DIAG_HOOK_NPENT].candidate_count == 2);
+            assert(lay.sites[DLC_DIAG_HOOK_NPENT].candidates[0] == 0x6da20ull);
+            assert(lay.sites[DLC_DIAG_HOOK_NPENT].candidates[1] == 0x6da30ull);
+        }
+    }
+
     puts("test_shellcore_scan: OK");
     return 0;
 }

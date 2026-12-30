@@ -97,6 +97,25 @@ _RE_P2_CLEANUP_FOREIGN = re.compile(r"P2 cleanup foreign\s+(td=[0-9a-fA-F]+.*)")
 _RE_P2_KMS_REATTACH_LINE = re.compile(r"P2 idx parked-reattach\s+(waiters=0x[0-9a-fA-F]+)")
 _RE_S3_PATCH_ORIG = re.compile(r"DIAG S3 patch \d+ off=0x[0-9a-fA-F]+ sz=\d+ orig=([0-9a-fA-F]{2,})(?:\s|$)")
 _RE_RIF_IOCTL_SKIPPED = re.compile(r"DIAG RIF ioctl result bypass skipped:\s*(.+)$")
+_RE_DLC_DIAG_INSTALLED = re.compile(
+    r"dlc diag hooks installed\s+(?:fw=0x([0-9a-fA-F]+)\s+)?(?:active=(\d+)/(\d+)\s+)?"
+    r"disp=\+0x([0-9a-fA-F]+)\s+mount=\+0x([0-9a-fA-F]+)\s+"
+    r"pkg=\+0x([0-9a-fA-F]+)\s+npent=\+0x([0-9a-fA-F]+)"
+)
+_RE_DLC_DIAG_SKIP_HOOK = re.compile(r"dlc diag skip\s+(\w+)\s+(.+)$")
+_RE_DLC_DIAG_SKIPPED_ALL = re.compile(r"dlc diag hooks skipped:\s*(.+)$")
+_RE_DLC_TRACE = re.compile(r"fpkg trace stage=(\d+)\s+value=0x([0-9a-fA-F]+)")
+
+_DLC_STAGE_MAP: dict[int, tuple[str, str]] = {
+    20: ("AppContent", "in"),
+    21: ("AppContent", "out"),
+    22: ("MountAddcont", "in"),
+    23: ("MountAddcont", "out"),
+    24: ("AddcontMountPkg", "in"),
+    25: ("AddcontMountPkg", "out"),
+    30: ("NpEntitlementAccess", "in"),
+    31: ("NpEntitlementAccess", "out"),
+}
 
 
 @dataclass
@@ -133,6 +152,10 @@ class SessionReport:
     p2_kms_parked_reattach: int = 0
     p2_temp_unmount_arms: int = 0
     s3_orig_captured: int = 0
+    dlc_diag_hooks: dict[str, str | int] | None = None
+    dlc_diag_skipped_hooks: list[str] = field(default_factory=list)
+    dlc_diag_stats: dict[str, dict[str, object]] = field(default_factory=dict)
+    dlc_diag_timeline: list[str] = field(default_factory=list)
     findings: list[dict[str, str]] = field(default_factory=list)
     last_lines: list[str] = field(default_factory=list)
 
@@ -223,6 +246,7 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
     saw_wmesg_ppfscleanup = False
     segv_fault: str | None = None
     segv_rip: str | None = None
+    dlc_pending: dict[str, list[str]] = {}
 
     for raw in lines:
         line = raw.strip()
@@ -562,6 +586,79 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
         if _RE_S3_PATCH_ORIG.search(line):
             report.s3_orig_captured += 1
 
+        if m := _RE_DLC_DIAG_INSTALLED.search(line):
+            disp_off = f"0x{int(m.group(4), 16):x}"
+            mount_off = f"0x{int(m.group(5), 16):x}"
+            pkg_off = f"0x{int(m.group(6), 16):x}"
+            npent_off = f"0x{int(m.group(7), 16):x}"
+            active = (
+                int(m.group(2))
+                if m.group(2) is not None
+                else sum(
+                    1
+                    for off in (disp_off, mount_off, pkg_off, npent_off)
+                    if off != "0x0"
+                )
+            )
+            total = int(m.group(3)) if m.group(3) is not None else 4
+            report.dlc_diag_hooks = {
+                "fw": f"0x{m.group(1).lower()}" if m.group(1) else (report.firmware or "unknown"),
+                "active": active,
+                "total": total,
+                "disp": disp_off,
+                "mount": mount_off,
+                "pkg": pkg_off,
+                "npent": npent_off,
+            }
+        if m := _RE_DLC_DIAG_SKIP_HOOK.search(line):
+            skip_entry = f"{m.group(1)} ({m.group(2).strip()})"
+            if skip_entry not in report.dlc_diag_skipped_hooks:
+                report.dlc_diag_skipped_hooks.append(skip_entry)
+        if m := _RE_DLC_DIAG_SKIPPED_ALL.search(line):
+            _add_finding(
+                report,
+                "dlc_diag_hooks_skipped",
+                "ShellCore DLC diagnostic layout",
+                f"dlc diag hooks skipped: {m.group(1).strip()}",
+            )
+        if m := _RE_DLC_TRACE.search(line):
+            stage = int(m.group(1))
+            if stage in _DLC_STAGE_MAP:
+                hook_name, direction = _DLC_STAGE_MAP[stage]
+                val_u32 = int(m.group(2), 16) & 0xFFFFFFFF
+                val_hex = f"0x{val_u32:x}"
+                entry = report.dlc_diag_stats.setdefault(
+                    hook_name,
+                    {
+                        "calls": 0,
+                        "returns": 0,
+                        "unique_args": [],
+                        "nonzero_returns": 0,
+                        "error_codes": [],
+                    },
+                )
+                if direction == "in":
+                    entry["calls"] = int(entry["calls"]) + 1
+                    uniq_args = entry["unique_args"]
+                    assert isinstance(uniq_args, list)
+                    if val_hex not in uniq_args and len(uniq_args) < 32:
+                        uniq_args.append(val_hex)
+                    dlc_pending.setdefault(hook_name, []).append(val_hex)
+                else:
+                    entry["returns"] = int(entry["returns"]) + 1
+                    if val_u32 != 0:
+                        entry["nonzero_returns"] = int(entry["nonzero_returns"]) + 1
+                        err_codes = entry["error_codes"]
+                        assert isinstance(err_codes, list)
+                        if val_hex not in err_codes and len(err_codes) < 32:
+                            err_codes.append(val_hex)
+                    stack = dlc_pending.get(hook_name)
+                    arg_hex = stack.pop() if stack else "?"
+                    if len(report.dlc_diag_timeline) < 64:
+                        report.dlc_diag_timeline.append(
+                            f"{hook_name}({arg_hex}) -> {val_hex}"
+                        )
+
     # Post-scan structural findings
     if saw_post_wake_eio is not None:
         _add_finding(
@@ -697,6 +794,14 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
             "PR #72 / kms waiter tracking",
             f"parked_reattach={report.p2_kms_parked_reattach}",
         )
+    if report.dlc_diag_hooks and report.dlc_diag_skipped_hooks:
+        _add_finding(
+            report,
+            "dlc_diag_partial_hooks",
+            "ShellCore DLC diagnostic layout",
+            f"Installed {report.dlc_diag_hooks['active']}/{report.dlc_diag_hooks['total']}; "
+            f"skipped: {', '.join(report.dlc_diag_skipped_hooks)}",
+        )
 
     non_empty = [ln.strip() for ln in lines if ln.strip()]
     report.last_lines = non_empty[-3:]
@@ -770,6 +875,29 @@ def format_text(path: Path, sessions: list[SessionReport]) -> str:
             if s.s3_orig_captured:
                 parts.append(f"s3_orig={s.s3_orig_captured}")
             out.append(f"  p2: {' '.join(parts)}")
+        if s.dlc_diag_hooks or s.dlc_diag_stats:
+            dlc_parts: list[str] = []
+            if s.dlc_diag_hooks:
+                h = s.dlc_diag_hooks
+                dlc_parts.append(
+                    f"hooks={h['active']}/{h['total']}"
+                    f"(disp=+{h['disp']},mount=+{h['mount']},pkg=+{h['pkg']},npent=+{h['npent']})"
+                )
+            for name in ("AppContent", "NpEntitlementAccess", "MountAddcont", "AddcontMountPkg"):
+                st = s.dlc_diag_stats.get(name)
+                if not st:
+                    continue
+                summary = f"{name}(in={st['calls']},out={st['returns']}"
+                if int(st["nonzero_returns"]) > 0:
+                    summary += f",nz={st['nonzero_returns']}"
+                summary += ")"
+                dlc_parts.append(summary)
+            out.append(f"  dlc_diag: {' '.join(dlc_parts)}")
+            if s.dlc_diag_timeline:
+                preview = "; ".join(s.dlc_diag_timeline[:8])
+                if len(s.dlc_diag_timeline) > 8:
+                    preview += f"; ... (+{len(s.dlc_diag_timeline) - 8} more)"
+                out.append(f"  dlc_trace: {preview}")
         for finding in s.findings:
             out.append(
                 f"  [!] {finding['code']} ({finding['issue_hint']}): {finding['detail']}"
