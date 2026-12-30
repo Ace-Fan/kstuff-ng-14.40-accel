@@ -1,20 +1,23 @@
 # kstuff-ng-14.40-accel (`main` branch)
 
 Faster FPKG install on PS5 firmware **14.40** — an accel layer on top of
-**[Fenix46/kstuff-ng-14.xx](https://github.com/Fenix46/kstuff-ng-14.xx) (ElKerninoStuff) `v0.1.7`**
-(`f95aaa9`), keeping the upstream FPKG/FSELF/rest-mode functionality intact.
+**[Fenix46/kstuff-ng-14.xx](https://github.com/Fenix46/kstuff-ng-14.xx) (ElKerninoStuff) `main`**
+(`6d3ac50`, post-`v0.1.7`), keeping the upstream FPKG/FSELF/rest-mode functionality intact.
 
 This branch was previously based on ElKerninoStuff `v0.1.5` + stack of wake/prewarm fixes
-(`v0.1.5-accel` … `v0.1.9-accel`). It has now been re-synced onto Fenix46 `v0.1.7`; the upstream
-`README.md` of that release is kept in [`README.upstream.md`](README.upstream.md).
+(`v0.1.5-accel` … `v0.1.9-accel`), then re-synced onto Fenix46 `v0.1.7` (`f95aaa9`), and is now
+synced to Fenix46 `main` `6d3ac50` (2026-12-30: single-pass ShellCore scan, RIF/alias-1423 polish,
+race copy escalation `0x20000 → 0x60000 → 0x171140`, MP4 fast-notify and 14.40 wake 15 s hold
+removed — with the 14.42 kevent + 100 ms idle-wait compatibility restored). The upstream `README.md`
+of `v0.1.7` is kept in [`README.upstream.md`](README.upstream.md).
 
 ## Repository branches
 
 | Branch | Upstream synced to | Notes |
 |---|---|---|
-| **`main`** (this branch) | Fenix46/kstuff-ng-14.xx `v0.1.7` (`f95aaa9`) | ElKerninoStuff + accel layer below |
-| `v106-accel` | EchoStretch/kstuff-ng `main` (`60a5937`) | v1.06 accel (race copy size, turbo, P3 DIAG) |
-| `p2k-accel` | Pharaoh2k/kstuff-ng-p2k `main` (`7a707b8`, v1.06.2) | p2k accel, tag `p2k-accel-v1.06` |
+| **`main`** (this branch) | Fenix46/kstuff-ng-14.xx `main` (`6d3ac50`) | ElKerninoStuff + accel layer below |
+| `v106-accel` | EchoStretch/kstuff-ng `main` (`8f87ebe`) | v1.06 accel (race copy size, turbo, P3 DIAG) |
+| `p2k-accel` | Pharaoh2k/kstuff-ng-p2k `main` (`747e7c4`, v1.06.3) | p2k accel, encrypted FPKG/license hooks |
 
 ## What upstream v0.1.7 already covers (no longer carried as fork patches)
 
@@ -46,7 +49,7 @@ resume timeouts/cancellation and shutdown quiescing itself.
    initial pre-read (~1.14 s) behind `core_main` teardown. Prewarm/prefetch are consumed once per
    boot and never reused after rest mode.
 2. **Race copy window override** (`KSTUFF_ALIAS_RACE_COPY_SIZE`, default `0x171140`, range
-   `0x2000..0x171140`): adopts upstream EchoStretch's conservative `0x171140` default (from
+   `0x8000..0x171140`): adopts upstream EchoStretch's conservative `0x171140` default (from
    `0712647`: lower values need per-firmware S3 stress; `0x80000` broke S3 wake on 14.42). The
    knob remains overridable for the `0x2000` setting validated on 14.40 retail (covers the
    `0x4044` builder read).
@@ -96,6 +99,24 @@ for this sync are in `dist/`:
 
 ## Status
 
+- **2026-12-30 upstream sync (`sync2`)**: all three branches merged their upstream heads and
+  rebuilt (stable/turbo, no `__memcpy_chk`):
+  - `main` ← Fenix46 `6d3ac50`: single-pass ShellCore scan with PML1 cache, monotonic alias
+    polling, async DB overlap, RIF scan boundary fix, alias-1423 race copy escalation
+    (`0x20000 → 0x60000 → 0x171140`), MP4 fast-notify bit `0x10` with the fixed 15 s hold on 14.40
+    wake dropped (14.42 kevent + 100 ms idle-wait compatibility restored in `1707259`), richer
+    alias-1423 failure diagnostics, mailbox/spin clock hardening.
+  - `v106-accel` ← EchoStretch `8f87ebe`: polled MSGBUF read reply validation (`min_text`), kevent
+    only on firmware < 14.00, kmalloc pool top-up/freeze before IDT handover, license restore,
+    `.20/.22` expiry, affinity restore, encrypted FPKG support (later partially reverted upstream).
+  - `p2k-accel` ← Pharaoh2k `747e7c4` (v1.06.3): encrypted FPKG / license / key hooks
+    (`fpkg_key_hook.S`, `fpkg_license.c`, `uelf/fpkg_keyed.c`), race copy escalation to
+    `KSTUFF_ALIAS_RACE_COPY_SIZE`, `alias_1423_install_gate()` returning `FPKG_PATCH_*`,
+    `g_alias_worker_mapped`, `KSTUFF_GC_LOCK_POISON` fix, payload-manager CI workflow.
+  - Conflict resolution kept upstream as the base and re-applied the accel layer (turbo skip,
+    P3 `DIAG` lines, prewarm/prefetch, `KSTUFF_ALIAS_RACE_COPY_SIZE` override).
+  - `sync2` builds have **not** been run on retail hardware yet; the hardware timings below are
+    from the previous `sync` builds (2026-12-29).
 - `v106-accel` and `p2k-accel` were synced to their upstreams, built (stable/turbo, no
   `__memcpy_chk`) and their stable builds were run on a retail 14.40 PS5 on 2026-12-29:
   autoload 8/8 done, `kstuff.elf` resident, ≥60 s stable, `DIAG INSTALL result=0`
