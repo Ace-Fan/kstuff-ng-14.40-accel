@@ -114,6 +114,8 @@ endif
 FPKG_BUILD := build/fpkg
 FPKG_ALIAS_IMAGES := $(FPKG_BUILD)/fpkg_alias_worker.bin
 FPKG_ALIAS_OBJ := $(FPKG_BUILD)/fpkg_alias_embed.o
+FPKG_KEY_HOOK_IMAGE := $(FPKG_BUILD)/fpkg_key_hook.bin
+FPKG_KEY_HOOK_OBJ := $(FPKG_BUILD)/fpkg_key_hook_embed.o
 
 PYTHON ?= python3
 FW_PATCH_SCRIPT := scripts/patch_fw_1423.py
@@ -141,8 +143,8 @@ LDLIBS := -lkernel \
 
 all: kstuff.elf
 
-kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_ALIAS_OBJ) Makefile $(FW_PATCH_SCRIPT)
-	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_ALIAS_OBJ) $(LDLIBS) -Wl,-s
+kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_ALIAS_OBJ) $(FPKG_KEY_HOOK_OBJ) Makefile $(FW_PATCH_SCRIPT)
+	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_ALIAS_OBJ) $(FPKG_KEY_HOOK_OBJ) $(LDLIBS) -Wl,-s
 	$(PYTHON) $(FW_PATCH_SCRIPT) $@
 
 %.o: %.c $(BUILD_CONFIG)
@@ -200,6 +202,16 @@ $(FPKG_BUILD)/fpkg_alias_worker.bin: src/fpkg/fpkg_alias_worker.S src/fpkg/fpkg_
 	$(FPKG_A53_LD) --target=aarch64-none-elf -Wl,-e,fpkg_write_blob_start -Wl,-Ttext,0 -nostdlib -o $(FPKG_BUILD)/fpkg_alias_worker.elf $(FPKG_BUILD)/fpkg_alias_worker.o
 	$(FPKG_A53_OBJCOPY) -O binary --only-section=.text $(FPKG_BUILD)/fpkg_alias_worker.elf $@
 	@test $$(wc -c < $@) -eq 952
+
+$(FPKG_KEY_HOOK_OBJ): src/fpkg/fpkg_key_hook_embed.S $(FPKG_KEY_HOOK_IMAGE) $(BUILD_CONFIG) | $(FPKG_BUILD)
+	$(CC) $(CPPFLAGS) -DFPKG_KEY_HOOK_BIN='"$(FPKG_KEY_HOOK_IMAGE)"' -c $< -o $@
+
+# Linked at the address where it is installed: it references stock A53 code.
+$(FPKG_KEY_HOOK_IMAGE): src/fpkg/fpkg_key_hook.S src/fpkg/fpkg_key_hook.h include/fpkg-keytab.h | $(FPKG_BUILD)
+	$(FPKG_A53_CC) --target=aarch64-none-elf -Iinclude -Isrc/fpkg -x assembler-with-cpp -c $< -o $(FPKG_BUILD)/fpkg_key_hook.o
+	$(FPKG_A53_LD) --target=aarch64-none-elf -Wl,-e,fpkg_key_hook_start -Wl,-Ttext,0x04e5dd08 -nostdlib -o $(FPKG_BUILD)/fpkg_key_hook.elf $(FPKG_BUILD)/fpkg_key_hook.o
+	$(FPKG_A53_OBJCOPY) -O binary --only-section=.text $(FPKG_BUILD)/fpkg_key_hook.elf $@
+	@test $$(wc -c < $@) -eq 200
 
 # ---------------------------------------------------------------------------
 # Pinned crypto submodules
