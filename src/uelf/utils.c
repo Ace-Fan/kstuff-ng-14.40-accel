@@ -834,6 +834,7 @@ static int run_gadget_capture_rax_checked(uint64_t* regs, uint64_t* rax)
     return run_gadget_result_checked(regs, RUN_GADGET_RESULT_RAX, rax);
 }
 
+
 static int run_gadget_no_result_checked(uint64_t* regs)
 {
     return run_gadget_result_checked(regs, RUN_GADGET_RESULT_NONE, NULL);

@@ -572,6 +572,23 @@ int main(void)
                 (unsigned long)probe.ret[3], (unsigned long)probe.ret[4], (unsigned long)probe.ret[5]);
         }
 #if KSTUFF_FPKG_P2
+        {
+            static uint64_t outer_seen[6];
+            if(have_probe && (probe.outer_arms != outer_seen[0]
+                || probe.outer_faults != outer_seen[1] || probe.outer_returns != outer_seen[2]
+                || probe.outer_ok != outer_seen[3] || probe.outer_fail != outer_seen[4]
+                || probe.outer_disarms != outer_seen[5]))
+            {
+                outer_seen[0] = probe.outer_arms; outer_seen[1] = probe.outer_faults;
+                outer_seen[2] = probe.outer_returns; outer_seen[3] = probe.outer_ok;
+                outer_seen[4] = probe.outer_fail; outer_seen[5] = probe.outer_disarms;
+                DIAG_PRINTF("kstuff-ng: DIAG P2 outer arms=%lu faults=%lu returns=%lu ok=%lu fail=%lu disarm=%lu test=%lx\n",
+                    (unsigned long)probe.outer_arms, (unsigned long)probe.outer_faults,
+                    (unsigned long)probe.outer_returns, (unsigned long)probe.outer_ok,
+                    (unsigned long)probe.outer_fail, (unsigned long)probe.outer_disarms,
+                    (unsigned long)probe.outer_test);
+            }
+        }
         if(have_probe
         && (probe.p2_hijacks != p2_seen[0] || probe.p2_emulated != p2_seen[1]
          || probe.p2_last_failure != p2_seen[2] || probe.armed != p2_seen[3]))

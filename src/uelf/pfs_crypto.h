@@ -48,3 +48,6 @@ int pfs_xts_virtual(struct crypto_request_cache* cache, uint64_t dst, uint64_t s
                     const uint8_t* key, uint64_t start, uint32_t count, int is_encrypt);
 int pfs_xts_virtual_fpu_held(struct crypto_request_cache* cache, uint64_t dst, uint64_t src, int key_id,
                              const uint8_t* key, uint64_t start, uint32_t count, int is_encrypt);
+int pfs_outer_xts_decrypt(struct crypto_request_cache* cache, uint64_t buf,
+                          int key_id, const uint8_t key[32], uint64_t tweak,
+                          uint8_t* bounce);

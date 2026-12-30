@@ -448,4 +448,46 @@ int pfs_xts_virtual(struct crypto_request_cache* cache, uint64_t dst, uint64_t s
     uelf_fpu_exit();
     return ans;
 }
+
+/* Outer PFS metadata blocks are one 64 KiB AES-XTS data unit with the outer
+ * tweak (0x800000000000 | block-1).  Decrypt in place using the registered
+ * native debug XTS key; bounce is a 64 KiB scratch when the kernel buffer is
+ * not physically contiguous in the DMEM window. */
+int pfs_outer_xts_decrypt(struct crypto_request_cache* cache, uint64_t buf,
+                          int key_id, const uint8_t key[32], uint64_t tweak,
+                          uint8_t* bounce)
+{
+    enum { OUTER_BLOCK_SIZE = 0x10000 };
+    if(uelf_fpu_enter())
+        return -1;
+    int ans = -1;
+    const struct xts_key_cache_entry* keys = NULL;
+    if(get_xts_key_cache_entry(cache, key_id, key, &keys))
+        goto exit;
+    uint64_t initial_tweak[2] = { tweak, 0 };
+    uint64_t phys = 0, phys_end = 0;
+    if(virt2phys(buf, &phys, &phys_end) && phys_end - phys >= OUTER_BLOCK_SIZE)
+    {
+        ans = isal_aes_xts_dec_128_expanded_key(keys->tweak_key_enc,
+                                                keys->data_key_dec,
+                                                (void*)initial_tweak,
+                                                OUTER_BLOCK_SIZE,
+                                                DMEM + phys, DMEM + phys);
+    }
+    else if(bounce)
+    {
+        if(copy_from_kernel(bounce, buf, OUTER_BLOCK_SIZE))
+            goto exit;
+        ans = isal_aes_xts_dec_128_expanded_key(keys->tweak_key_enc,
+                                                keys->data_key_dec,
+                                                (void*)initial_tweak,
+                                                OUTER_BLOCK_SIZE,
+                                                bounce, bounce);
+        if(!ans && copy_to_kernel(buf, bounce, OUTER_BLOCK_SIZE))
+            ans = -1;
+    }
+exit:
+    uelf_fpu_exit();
+    return ans;
+}
 #endif

@@ -294,6 +294,10 @@ static inline int is_fself_trap_rip(uint64_t rip)
 // Any thread that read the poisoned owner faults here, so match on the value rather than a one-shot flag.
 static int try_handle_gp_probe(uint64_t* regs)
 {
+#if KSTUFF_FPKG_P2
+    if(try_handle_fpkg_outer_read_fault(regs))
+        return 1;
+#endif
 #if KSTUFF_FSELF_P3
     if(try_handle_fself_p3_gp(regs))
         return 1;
@@ -372,6 +376,8 @@ static inline int handle_kernel_trap_fast(uint64_t* regs, uint64_t rip)
         return 1;
 #endif
 #if KSTUFF_FPKG_P2
+    if(try_handle_fpkg_outer_read_return(regs))
+        return 1;
     if(try_handle_fpkg_p2_return(regs))
         return 1;
 #endif

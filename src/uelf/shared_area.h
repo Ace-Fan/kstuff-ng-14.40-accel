@@ -116,6 +116,18 @@ struct kstuff_klogk
 #define KSTUFF_GP_PROBE_POISON 0xdeb6c0ffee000000ull
 
 /* Filled by UELF on the first lock-owner fault and polled by kstuff's main thread, which klogs it. */
+#if KSTUFF_FPKG_P2
+struct kstuff_fpkg_outer_slot
+{
+    uint32_t state;
+    uint32_t key_handle;
+    uint64_t buf;
+    uint64_t tweak;
+    uint64_t real_ret;
+};
+enum { SHARED_FPKG_OUTER_SLOTS = 4 };
+#endif
+
 struct kstuff_gp_probe
 {
     uint64_t lock;
@@ -182,6 +194,21 @@ struct kstuff_gp_probe
     uint64_t cleanup_foreign_hits;
     uint64_t cleanup_rearm_race;
     uint64_t cleanup_arm_errors;
+    /* Native outer FPKG CPU decrypt hook counters. */
+    uint64_t outer_arms;
+    uint64_t outer_faults;
+    uint64_t outer_returns;
+    uint64_t outer_ok;
+    uint64_t outer_fail;
+    uint64_t outer_disarms;
+    uint64_t outer_test;
+    /* Shared across per-CPU UELF copies: native debug handles, ICV poison state and in-flight read slots. */
+    uint64_t outer_ctx;
+    uint64_t outer_icv_real;
+    uint64_t outer_armed;
+    uint64_t native_xts_handle;
+    uint64_t native_cmac_handle;
+    struct kstuff_fpkg_outer_slot outer_slots[SHARED_FPKG_OUTER_SLOTS];
 #endif
 };
 

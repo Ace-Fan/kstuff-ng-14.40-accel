@@ -110,7 +110,7 @@ static void copyin_page_or_die(uint64_t dst, const uint64_t page[512])
 
 #if KSTUFF_KELF_NO_TF
 // Larger P2 UELF images likely overflow one 4 MiB block mid-install, so refill with smaller blocks and log each refill.
-static uint64_t mem_blocks[32];
+static uint64_t mem_blocks[64];
 enum { KMALLOC_CHUNK_SIZE = 1 << 20 };
 #else
 static uint64_t mem_blocks[8];
@@ -2909,6 +2909,16 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     else
         shared_area_kernel = comparison_table + 65536;
     kmemzero((void*)shared_area_kernel, SHARED_AREA_SIZE);
+#if KSTUFF_FPKG_P2
+    {
+        uint64_t kmbp_scratch = shared_area_kernel
+            + __builtin_offsetof(struct shared_area_layout, gp_probe.outer_slots);
+        if(copyin(shared_area_kernel
+                  + __builtin_offsetof(struct shared_area_layout, gp_probe.outer_test),
+                  &kmbp_scratch, 8) != 8)
+            die();
+    }
+#endif
 #if KSTUFF_KELF_NO_TF
     kstuff_shared_area_kernel = shared_area_kernel;
 #endif
@@ -3142,8 +3152,8 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 #if KSTUFF_KELF_NO_TF
     // mprotect is widened at syscall entry in UELF (no debug-register watchpoint on 14.xx); other hooks still arm #DB and stay off.
     // execve is hooked so the app wire bit is set at syscall entry (no DR aslr_fix trap on 14.xx).
-    static const int syscalls_to_hook_for_ps4[] = { SYS_getppid, SYS_mprotect, SYS_execve };
-    static const int syscalls_to_hook_for_ps5[] = { SYS_getppid, SYS_mprotect, SYS_execve };
+    static const int syscalls_to_hook_for_ps4[] = { SYS_getppid, SYS_mprotect, SYS_execve, SYS_ioctl };
+    static const int syscalls_to_hook_for_ps5[] = { SYS_getppid, SYS_mprotect, SYS_execve, SYS_ioctl };
 #if KSTUFF_FPKG_P2
     // FPKG nmount arms the SblPfs:sx poison and its exit frame disarms it; ioctl emulates npdrm in UELF.
     static const int extra_syscalls_to_hook_for_shellcore[] = { SYS_getppid, SYS_nmount, SYS_unmount, SYS_ioctl };
