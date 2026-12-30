@@ -1610,6 +1610,7 @@ static int wait_coredump_task_idle(void) {
 
 struct polled_reply {
     uint32_t offset;       /* Reply header position in the DMA buffer. */
+    uint32_t min_text;     /* Minimum GET_MSGBUF text_size when worker_nonce == 0. */
     uint64_t worker_nonce; /* Nonzero for GET_BACKTRACE worker requests. */
 };
 
@@ -1619,17 +1620,35 @@ static int read_worker_deci_result(uint64_t buffer, uint32_t request_size,
 
 static int wait_polled_reply(uint64_t buffer, const struct polled_reply *reply) {
     enum { MAX_MS = 15000 };
+    _Static_assert(MSGBUF_DECI_PREFIX_SIZE == 0x68U,
+                   "GET_MSGBUF polled reply header size");
     for (int elapsed = 0; elapsed < MAX_MS; ++elapsed) {
-        uint32_t magic = 0;
-        if (kread32_checked(buffer + reply->offset, &magic) != 0)
-            return -1;
-        if (magic == DECI5S_MAGIC) {
-            /* The worker builds its header before patching; only a decodable result proves it finished. */
-            struct fpkg_bootstrap_worker_result result;
-            if (!reply->worker_nonce ||
-                read_worker_deci_result(buffer, reply->offset,
-                                        reply->worker_nonce, &result) >= 0)
+        if (!reply->worker_nonce && reply->min_text) {
+            uint8_t hdr[MSGBUF_DECI_PREFIX_SIZE];
+            uint32_t magic = 0, packet_size = 0, text_size = 0;
+            if (kernel_copyout(buffer + reply->offset, hdr, sizeof(hdr)) != 0)
+                return -1;
+            memcpy(&magic, hdr, sizeof(magic));
+            memcpy(&packet_size, hdr + 8, sizeof(packet_size));
+            memcpy(&text_size, hdr + 0x60, sizeof(text_size));
+            if (magic == DECI5S_MAGIC &&
+                text_size >= reply->min_text &&
+                text_size <= UINT32_MAX - MSGBUF_DECI_PREFIX_SIZE - 8U &&
+                packet_size == MSGBUF_DECI_PREFIX_SIZE +
+                                   round_up_8(text_size))
                 return 0;
+        } else {
+            uint32_t magic = 0;
+            if (kread32_checked(buffer + reply->offset, &magic) != 0)
+                return -1;
+            if (magic == DECI5S_MAGIC) {
+                /* The worker builds its header before patching; only a decodable result proves it finished. */
+                struct fpkg_bootstrap_worker_result result;
+                if (!reply->worker_nonce ||
+                    read_worker_deci_result(buffer, reply->offset,
+                                            reply->worker_nonce, &result) >= 0)
+                    return 0;
+            }
         }
         usleep(1000);
     }
@@ -1750,12 +1769,15 @@ static int send_sdbgp_packet_ex(void *request, uint32_t request_size,
         }
     }
     if (polled) {
-        const uint8_t zero[sizeof(struct deci5s_cmd_hdr)] = {0};
+        const size_t clear_size = polled->min_text
+            ? MSGBUF_DECI_PREFIX_SIZE : sizeof(struct deci5s_cmd_hdr);
+        const uint8_t zero[MSGBUF_DECI_PREFIX_SIZE] = {0};
+        _Static_assert(sizeof(zero) >= sizeof(struct deci5s_cmd_hdr),
+                       "polled reply clear buffer size");
         failure_stage = "clear polled reply";
         if (polled->offset < request_size ||
-            polled->offset > raw_size - sizeof(zero) ||
-            kernel_copyin(zero, buffer + polled->offset,
-                          sizeof(zero)) != 0)
+            polled->offset > raw_size - clear_size ||
+            kernel_copyin(zero, buffer + polled->offset, clear_size) != 0)
             goto out;
     }
     failure_stage = "copy source";
@@ -2240,10 +2262,14 @@ int a53_transport_msgbuf_read_window(uint32_t firmware, uint64_t address,
     packet.command.common.total_size = sizeof(packet.command);
     packet.command.common.type = SDBGP_GET_MSGBUF;
     uint64_t buffer = 0;
-    const struct polled_reply polled = {.offset = PACKET_SIZE};
+    const struct polled_reply polled = {
+        .offset = PACKET_SIZE,
+        .min_text = (uint32_t)wanted,
+    };
     if (send_sdbgp_packet_ex(&packet, sizeof(packet), NULL, 0, 0, 0,
                              &buffer, NULL, 0, 0, 0, 0, 0,
-                             &polled) != 0 || !buffer) {
+                             firmware >= 0x14000000U ? &polled : NULL) != 0 ||
+        !buffer) {
         klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF safe-window read command failed\n");
         goto restore;
     }
@@ -2652,7 +2678,7 @@ static int invoke_backtrace_on_core(
     const int sent = send_sdbgp_packet_ex(
         request, request_size, NULL, 0, core1, 0, &buffer,
         NULL, 0, write_backend && core1, 0, !write_backend, !core1,
-        write_backend || !nonce ? NULL : &polled);
+        (write_backend || !nonce || firmware < 0x14000000U) ? NULL : &polled);
     const int decoded = sent == 0 ?
         read_worker_deci_result(buffer, request_size, nonce, out) : -1;
     free(packet);
