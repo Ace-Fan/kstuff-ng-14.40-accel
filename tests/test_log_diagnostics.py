@@ -285,6 +285,20 @@ class LogDiagnosticsTests(unittest.TestCase):
         urgent_codes = {f["code"] for f in urgent_report.findings}
         self.assertTrue({"crypto_urgent_failure", "p3_block_refused"}.issubset(urgent_codes))
 
+    def test_unhandled_kernel_gp_detected_and_forwarded_in_source(self) -> None:
+        sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff9999",
+            "2.0 kstuff-k: #12 unhandled kernel #GP rip=ffffffff80123456 errc=0 rsp=fffffe0012345678",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, sample)
+        codes = {f["code"] for f in report.findings}
+        self.assertIn("unhandled_kernel_gp", codes)
+
+        uelf_main = (Path(__file__).resolve().parents[1] / "src/uelf/main.c").read_text(encoding="utf-8")
+        self.assertIn("RETURN_GENERIC_DECRYPT(0);", uelf_main)
+        self.assertIn("if(__builtin_expect(!handled && intno == 13, 0))", uelf_main)
+        self.assertIn("goto from_userspace;", uelf_main)
+
 
 if __name__ == "__main__":
     unittest.main()

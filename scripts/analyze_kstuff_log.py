@@ -72,6 +72,7 @@ _RE_CRYPTO_URGENT_FAIL = re.compile(
 _RE_CRYPTO_REJECTED_HANDLE = re.compile(r"rejected fake handle\b.*?\bhandle=([0-9a-fA-F]+)")
 _RE_P3_BLOCK_REFUSED = re.compile(r"kstuff-k:.*?(P3 block refused\s+.*)$")
 _RE_P3_CTX_ALIAS = re.compile(r"kstuff-k:.*?(P3 loadable ctx alias\s+.*)$")
+_RE_UNHANDLED_KGP = re.compile(r"kstuff-k:.*?(unhandled kernel #GP\s+.*)$")
 _RE_PPFSCLEANUP_WMESG = re.compile(r"wmesg=ppfscleanup")
 _RE_CLEANUP_ERR40 = re.compile(r"cleanup_a53io_pkg_keys\(\).*error=-40")
 _RE_CLEANUP_EMULATED = re.compile(
@@ -504,6 +505,13 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
                 report,
                 "p3_loadable_ctx_alias",
                 "PR #59 / EchoStretch#147",
+                m.group(1).strip(),
+            )
+        if m := _RE_UNHANDLED_KGP.search(line):
+            _add_finding(
+                report,
+                "unhandled_kernel_gp",
+                "Issue #60",
                 m.group(1).strip(),
             )
         if _RE_PPFSCLEANUP_WMESG.search(line):
