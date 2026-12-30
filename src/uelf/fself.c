@@ -1076,14 +1076,19 @@ static int fself_p3_release_locks(uint64_t td)
     const uint64_t since = __atomic_exchange_n(&shared_area.fself_p3.holder_tsc, 0, __ATOMIC_ACQ_REL);
     if(since)
     {
+        const uint64_t now = uelf_rdtsc();
         // Only the holder releases, so this read-compare-store has no competing writer.
-        const uint64_t held = uelf_rdtsc() - since;
-        if(held > __atomic_load_n(&shared_area.fself_p3.max_hold_ticks, __ATOMIC_RELAXED))
+        // Guard against slight cross-core TSC skew if the thread migrates while holding.
+        if(now > since)
         {
-            __atomic_store_n(&shared_area.fself_p3.max_hold_ticks, held, __ATOMIC_RELAXED);
-            __atomic_store_n(&shared_area.fself_p3.max_hold_site,
-                             __atomic_load_n(&shared_area.fself_p3.holder_site, __ATOMIC_RELAXED),
-                             __ATOMIC_RELAXED);
+            const uint64_t held = now - since;
+            if(held > __atomic_load_n(&shared_area.fself_p3.max_hold_ticks, __ATOMIC_RELAXED))
+            {
+                __atomic_store_n(&shared_area.fself_p3.max_hold_ticks, held, __ATOMIC_RELAXED);
+                __atomic_store_n(&shared_area.fself_p3.max_hold_site,
+                                 __atomic_load_n(&shared_area.fself_p3.holder_site, __ATOMIC_RELAXED),
+                                 __ATOMIC_RELAXED);
+            }
         }
     }
     __atomic_store_n(&shared_area.fself_p3.holder, 0, __ATOMIC_RELEASE);
@@ -1325,9 +1330,16 @@ static int fself_p3_emulate_loadable(const uint64_t* regs, uint64_t request)
     s_context_cache.valid = 0;
     s_header_cache.valid = 0;
     // entry->ctx is one of authmgr's recycled context slots; if it now carries another id, its header is not this module's.
-    uint32_t slot_id;
+    // Falling through here could hand back the authinfo of whichever module recycled the slot.
+    uint32_t slot_id = 0;
     if(copy_u32_from_kernel(&slot_id, entry->ctx + 0x1c) || slot_id != id)
+    {
         fself_p3_count(&shared_area.fself_p3.ctx_alias);
+        KLOGK(KLOGK_URGENT, "P3 loadable ctx alias id=%u slot=%u ctx=%lx",
+              id, slot_id, entry->ctx);
+        fself_p3_fail(FSELF_P3_FAIL_AUTHINFO);
+        return FSELF_P3_DENIED;
+    }
     if(!get_context_fself_info(entry->ctx, &e_type, &is_ps4, authinfo, &have_authinfo))
     {
         fself_p3_fail(FSELF_P3_FAIL_AUTHINFO);

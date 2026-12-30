@@ -1030,7 +1030,7 @@ static int install_shellcore_fpkg_hook(
                                   syscall_target, 1)
     || replace_shellcore_blob_u64(prepared_blob, blob_size,
                                   SHELLCORE_FPKG_CLOSE_PLACEHOLDER,
-                                  helper_target[0], 2)
+                                  helper_target[0], 1)
     || replace_shellcore_blob_u64(prepared_blob, blob_size,
                                   SHELLCORE_FPKG_OPEN_PLACEHOLDER,
                                   helper_target[1], 1)
@@ -1972,9 +1972,10 @@ if (fwver < 0x1400) {
     }
     LOAD_LOG("kstuff-ng: DIAG H8 kelf/uelf built for all cpus; installing IDT/TSS hooks\n"); diag_settle(120000);
     load_stamp("per-cpu images built");
-    if(no_tf)
     {
-        // Sysent copies, the ShellCore sysentvec and later fpkg state are all allocated after the hooks go in; make sure one block holds them.
+        // Sysent copies and the ShellCore sysentvec are allocated after IDT/TSS
+        // handover (which overwrites r0gdb's IST3/IST4 gates on all firmwares);
+        // ensure one pool block already has headroom and freeze further growth.
         int room = 0;
         for(int i = 0; i < KMALLOC_SLOTS; i += 2)
             if(mem_blocks[i + 1] - mem_blocks[i] >= KMALLOC_CHUNK_SIZE / 2)
@@ -2308,6 +2309,14 @@ if (fwver < 0x1400) {
                             (unsigned long)kread8(kms + 0xa0), (unsigned long)kread8(kms + 0xa8));
             else
                 klog_printf("kstuff-ng: DIAG FPKG P2 index lock not found; get/put index hooks off\n");
+            // The key table's globals are known for these retail kernels only; UELF checks their values before every use.
+            if(FPKG_KEYTAB_FIRMWARE_SUPPORTED(fwver) && get_kit_type() == KIT_RETAIL)
+            {
+                uint64_t keyed_kdata = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, fpkg_keyed.kdata);
+                uint64_t base = kdata_base;
+                if(copyin(keyed_kdata, &base, 8) != 8)
+                    klog_printf("kstuff-ng: DIAG FPKG P2 key table publish failed; encrypted FPKGs off\n");
+            }
         }
         {
             // "auth sm sx" brackets every authmgr SAMU call; same .data offset on 14.00 and 14.22, so prove name and class before UELF trusts it.
@@ -2485,7 +2494,8 @@ if (fwver < 0x1400) {
         }
 #endif
     }
-    notify("Welcome To Kstuff NG 1.06.2\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, Pharaoh2k, Mart, ArkSama and Fuuko",
+    r0gdb_restore_affinity();
+    notify("Welcome To Kstuff NG 1.06.3\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, Pharaoh2k, Mart, ArkSama and Fuuko",
            (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
     return 0;
 }
