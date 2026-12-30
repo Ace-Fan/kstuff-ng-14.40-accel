@@ -380,7 +380,6 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
 #endif
     }
     {
-        uint32_t gate[6] = {0};
 #if KSTUFF_SKIP_RACE_VERIFY
         if (a53_transport_alias_race_1423_ex(ALIAS_1423_T_GATE,
                                              (uint32_t)ALIAS_1423_EXEC_VA,
@@ -390,6 +389,7 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
         }
         klog_printf("kstuff-ng: fpkg: alias-1423 gate race done (readback skipped)\n");
 #else
+        uint32_t gate[6] = {0};
         int ok = 0, gate_read_failed = 0;
         for (unsigned attempt = 1; attempt <= 3 && !ok; attempt++) {
             const uint64_t copy_len = race_copy_lens[attempt - 1] > KSTUFF_ALIAS_RACE_COPY_SIZE
