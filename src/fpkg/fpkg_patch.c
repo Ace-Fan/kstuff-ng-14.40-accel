@@ -1323,30 +1323,27 @@ static int fpkg_key_unconnected(int result,
 static int fpkg_install_key_hook(const struct fpkg_context *ctx,
                                  const struct fpkg_bootstrap_record *patch,
                                  int present) {
-    const enum fpkg_key_pass last = present ? FPKG_KEY_VERIFY : FPKG_KEY_INSTALL;
-    for (enum fpkg_key_pass pass = FPKG_KEY_INSTALL; pass <= last; pass++) {
-        struct fpkg_bootstrap_record records[FPKG_BOOTSTRAP_RECORD_COUNT];
-        struct fpkg_bootstrap_result stopped = {0};
-        fpkg_key_records(ctx, patch, pass, records);
-        const int result = ctx->transport->run_bootstrap(
-            ctx->transport->context, records, FPKG_BOOTSTRAP_RECORD_COUNT,
-            &stopped);
-        if (result == FPKG_PATCH_SUCCESS)
-            continue;
-        fpkg_log_stop(ctx, "A53 key hook run stopped", records, &stopped);
-        if (present && (result == FPKG_PATCH_FAILURE ||
-                        result == FPKG_PATCH_NO_REPLY))
-            return FPKG_PATCH_FAILURE;
-        if (!present && fpkg_key_unconnected(result, &stopped)) {
-            fpkg_logf(ctx, "[!] A53 key hook not installed: encrypted FPKGs stay off; the normal FPKG patch is in place");
-            return FPKG_PATCH_SUCCESS;
-        }
-        fpkg_criticalf(ctx,
-            "[!] CRITICAL FPKG install error: the A53 key hook state is unknown (pass %d, status %u, record %u); reboot is required",
-            (int)pass, stopped.status, stopped.index);
-        return FPKG_PATCH_REBOOT_REQUIRED;
+    const enum fpkg_key_pass pass = present ? FPKG_KEY_VERIFY : FPKG_KEY_INSTALL;
+    struct fpkg_bootstrap_record records[FPKG_BOOTSTRAP_RECORD_COUNT];
+    struct fpkg_bootstrap_result stopped = {0};
+    fpkg_key_records(ctx, patch, pass, records);
+    const int result = ctx->transport->run_bootstrap(
+        ctx->transport->context, records, FPKG_BOOTSTRAP_RECORD_COUNT,
+        &stopped);
+    if (result == FPKG_PATCH_SUCCESS)
+        return FPKG_PATCH_SUCCESS_KEYED;
+    fpkg_log_stop(ctx, "A53 key hook run stopped", records, &stopped);
+    if (present && (result == FPKG_PATCH_FAILURE ||
+                    result == FPKG_PATCH_NO_REPLY))
+        return FPKG_PATCH_FAILURE;
+    if (!present && fpkg_key_unconnected(result, &stopped)) {
+        fpkg_logf(ctx, "[!] A53 key hook not installed: encrypted FPKGs stay off; the normal FPKG patch is in place");
+        return FPKG_PATCH_SUCCESS;
     }
-    return FPKG_PATCH_SUCCESS_KEYED;
+    fpkg_criticalf(ctx,
+        "[!] CRITICAL FPKG install error: the A53 key hook state is unknown (pass %d, status %u, record %u); reboot is required",
+        (int)pass, stopped.status, stopped.index);
+    return FPKG_PATCH_REBOOT_REQUIRED;
 }
 
 static int fpkg_install_bootstrap(const struct fpkg_context *ctx,
