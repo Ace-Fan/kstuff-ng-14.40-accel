@@ -203,22 +203,62 @@ Each numbered point is one commit.
 10. `docs(fpkg): update keyed mount status and live checklist`
     - verification notes and live preflight steps.
 
-## Offline verification
+## Implementation status
 
-- Build `kstuff.elf` and `uelf.bin`.
-- Check hook image size (200 bytes) and branch encodings.
-- Check shared area size and layout asserts.
-- Disassemble the generated hook binary and compare against the expected mark and
-  queue instruction sequence and offsets.
-- Unit-style host checks for entry construction, handle math and table layout
-  arithmetic where practical.
+All ten points are implemented as separate local commits on `main`.
+
+Offline checks completed:
+
+- `kstuff.elf` and `uelf.bin` build with the SDK toolchain.
+- `build/fpkg/fpkg_key_hook.bin` is exactly 200 bytes.
+- Hook disassembly: `mark` at `0x04e5dd08` is 18 words ending in the helper
+  branch; `queue` starts at `0x04e5dd50` (offset `0x48`) and is 32 words ending
+  in the decrypt branch. The BootConfig load points at `0x04e28008`, the copy
+  source arithmetic resolves to `base + 0x19a00 + 64 * entry`, and the slots and
+  flags match the engine layout.
+- `shared_area_layout` is 17744 bytes under the default 14.x configuration
+  (limit 24576); the keyed state is 2144 bytes with 24 slots of 88 bytes.
+- `uelf.bin` is 173632 bytes, well inside the UELF shared-area limit.
+- The alias worker preflight/sync order matches the key plan: hook image words in
+  the cave range are written and synchronized at record 61; the queue branch at
+  record 63 is synchronized at record 64; the mark branch at record 73 is
+  synchronized by the final barrier.
+- The bit range `0x1c0..0x1ef` is cleared from the `kms` bitmap together with the
+  existing synthetic bits and kept out of the native allocator for the boot.
+
+Known limitations of this phase:
+
+- Rest mode is refused while a keyed package is mounted or after a failed keyed
+  mount. Keyed resume shadow support is not implemented yet.
+- Only retail 14.23 enables the key hook.
+- Passcode verification against the CNT KEYS entry is not performed; the debug
+  default passcode derivation is used as before. A non-default passcode package
+  would fail to mount with the key hook enabled.
+- If the runtime BootConfig value at `0x04e28008` differs from
+  `0x0001000010000000`, the key hook preflight stops before any write and the
+  previous native path remains active.
 
 ## Live verification (only with explicit approval)
 
-- Preflight read of `0x04e28008` (expect `0x0001000010000000`), `kdata+0x18b0ae8`
-  and `kdata+0x18b16d8` on the console.
-- Load kstuff; confirm normal patch plus key hook verified, `READY_KEYED` logged,
-  no critical notification.
-- Mount `PPSA31246`; confirm A53 reads use the keyed path and the inner NAPS/Kraken
-  image reads succeed.
-- No distruzione, no cancellazione del PKG sorgente; test in un solo passaggio.
+Preflight reads before loading any new payload:
+
+1. Read `0x04e28008` (A53 BootConfig, if reachable through the existing transport)
+   and expect `0x0001000010000000`.
+2. Read `kdata+0x18b0ae8` (expect `0x10000000`), `kdata+0x18b16d8` (expect `1`) and
+   `kdata+0x18b0af0` (expect `0x199c0`).
+3. Confirm no critical notification and no unexpected A53 worker errors.
+
+Staged test (one console session, explicit approval):
+
+1. Load kstuff; check the log for:
+   - normal patch verified;
+   - `A53 key hook for encrypted FPKGs verified`;
+   - absence of `A53 key hook not installed` and `CRITICAL FPKG`.
+2. Launch/mount `PPSA31246`; check for `P2 keyed reserve ...`, `P2 verify keyed
+   handle=...`, and the absence of the ZCN/Naps error.
+3. Confirm the inner image reads complete and the game reaches the next boot
+   stage.
+4. Do not delete or alter the source FPKG; no destructive test without explicit
+   approval.
+5. If the mount fails, capture the full klog before rebooting. A failed keyed
+   mount sets the no-sleep flag for that boot.
