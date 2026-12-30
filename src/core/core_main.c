@@ -1846,9 +1846,11 @@ static int scan_and_patch_shellcore_text(
 #define DLC_DIAG_DISPATCH_OFFSET 0x17a0ull
 #define DLC_DIAG_MOUNT_OFFSET 0x8040f0ull
 #define DLC_DIAG_PKG_OFFSET 0x822d60ull
+#define DLC_DIAG_NPENT_OFFSET 0x6da20ull
 #define DLC_DIAG_DISPATCH_COPY 16u
 #define DLC_DIAG_MOUNT_COPY 12u
 #define DLC_DIAG_PKG_COPY 12u
+#define DLC_DIAG_NPENT_COPY 16u
 
 extern const unsigned char dlc_diag_blob_start[];
 extern const unsigned char dlc_diag_blob_end[];
@@ -1864,18 +1866,25 @@ static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
     static const unsigned char prologue_original[DLC_DIAG_MOUNT_COPY] = {
         0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56,
         0x41, 0x55, 0x41, 0x54};
+    static const unsigned char npent_original[DLC_DIAG_NPENT_COPY] = {
+        0x4c, 0x89, 0xc8, 0x44, 0x8b, 0x4c, 0x24, 0x08,
+        0x48, 0x89, 0xf7, 0x89, 0xd6, 0x48, 0x89, 0xca};
     static const uint64_t dispatch_marker = 0x1122334455667781ull;
     static const uint64_t mount_marker = 0x1122334455667782ull;
     static const uint64_t pkg_marker = 0x1122334455667783ull;
+    static const uint64_t npent_marker = 0x1122334455667784ull;
     static const uint64_t dispatch_orig_placeholder = 0x1122334455667791ull;
     static const uint64_t mount_orig_placeholder = 0x1122334455667792ull;
     static const uint64_t pkg_orig_placeholder = 0x1122334455667793ull;
+    static const uint64_t npent_orig_placeholder = 0x1122334455667794ull;
     static const uint64_t dispatch_counter_placeholder = 0x11223344556677a1ull;
     static const uint64_t dispatch_slots_placeholder = 0x11223344556677a2ull;
     static const uint64_t mount_counter_placeholder = 0x11223344556677a3ull;
     static const uint64_t mount_slots_placeholder = 0x11223344556677a4ull;
     static const uint64_t pkg_counter_placeholder = 0x11223344556677a5ull;
     static const uint64_t pkg_slots_placeholder = 0x11223344556677a6ull;
+    static const uint64_t npent_counter_placeholder = 0x11223344556677a7ull;
+    static const uint64_t npent_slots_placeholder = 0x11223344556677a8ull;
 
     const size_t blob_size = (size_t)((uintptr_t)dlc_diag_blob_end
                                     - (uintptr_t)dlc_diag_blob_start);
@@ -1886,10 +1895,12 @@ static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
     const uint64_t dispatch_site = shellcore_base + DLC_DIAG_DISPATCH_OFFSET;
     const uint64_t mount_site = shellcore_base + DLC_DIAG_MOUNT_OFFSET;
     const uint64_t pkg_site = shellcore_base + DLC_DIAG_PKG_OFFSET;
+    const uint64_t npent_site = shellcore_base + DLC_DIAG_NPENT_OFFSET;
     if(text_end <= shellcore_base
     || dispatch_site + DLC_DIAG_DISPATCH_COPY > text_end
     || mount_site + DLC_DIAG_MOUNT_COPY > text_end
-    || pkg_site + DLC_DIAG_PKG_COPY > text_end)
+    || pkg_site + DLC_DIAG_PKG_COPY > text_end
+    || npent_site + DLC_DIAG_NPENT_COPY > text_end)
         return 0;
 
     unsigned char probe[DLC_DIAG_DISPATCH_COPY];
@@ -1906,6 +1917,10 @@ static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
     if(lock_shellcore_range(pid, pkg_site, DLC_DIAG_PKG_COPY, locked)
     || phys_copyout(probe, pkg_site, DLC_DIAG_PKG_COPY, dmap, cr3)
     || !shellcore_bytes_equal(probe, prologue_original, DLC_DIAG_PKG_COPY))
+        goto unsupported;
+    if(lock_shellcore_range(pid, npent_site, DLC_DIAG_NPENT_COPY, locked)
+    || phys_copyout(probe, npent_site, DLC_DIAG_NPENT_COPY, dmap, cr3)
+    || !shellcore_bytes_equal(probe, npent_original, DLC_DIAG_NPENT_COPY))
         goto unsupported;
 
     uint64_t syscall_target = 0;
@@ -1924,16 +1939,21 @@ static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
                                   mount_site + DLC_DIAG_MOUNT_COPY, 1)
     || replace_shellcore_blob_u64(prepared_blob, blob_size,
                                   pkg_orig_placeholder,
-                                  pkg_site + DLC_DIAG_PKG_COPY, 1))
+                                  pkg_site + DLC_DIAG_PKG_COPY, 1)
+    || replace_shellcore_blob_u64(prepared_blob, blob_size,
+                                  npent_orig_placeholder,
+                                  npent_site + DLC_DIAG_NPENT_COPY, 1))
         goto unsupported;
 
-    size_t dispatch_entry = 0, mount_entry = 0, pkg_entry = 0;
+    size_t dispatch_entry = 0, mount_entry = 0, pkg_entry = 0, npent_entry = 0;
     if(find_shellcore_blob_entry(prepared_blob, blob_size, dispatch_marker,
                                  &dispatch_entry)
     || find_shellcore_blob_entry(prepared_blob, blob_size, mount_marker,
                                  &mount_entry)
     || find_shellcore_blob_entry(prepared_blob, blob_size, pkg_marker,
-                                 &pkg_entry))
+                                 &pkg_entry)
+    || find_shellcore_blob_entry(prepared_blob, blob_size, npent_marker,
+                                 &npent_entry))
         goto unsupported;
 
     uint64_t wrapper_base = 0;
@@ -2000,7 +2020,13 @@ static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
                                   data_base + 0x10, 1)
     || replace_shellcore_blob_u64(prepared_blob, blob_size,
                                   pkg_slots_placeholder,
-                                  data_base + 0x820, 1))
+                                  data_base + 0x820, 1)
+    || replace_shellcore_blob_u64(prepared_blob, blob_size,
+                                  npent_counter_placeholder,
+                                  data_base + 0x18, 1)
+    || replace_shellcore_blob_u64(prepared_blob, blob_size,
+                                  npent_slots_placeholder,
+                                  data_base + 0xc20, 1))
     {
         remote_syscall(pid, SYS_munmap, data_base,
                        SHELLCORE_DLC_DIAG_DATA_MAP_SIZE, 0, 0, 0, 0);
@@ -2032,6 +2058,7 @@ static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
     uint64_t wrapper_dispatch = wrapper_base + dispatch_entry;
     uint64_t wrapper_mount = wrapper_base + mount_entry;
     uint64_t wrapper_pkg = wrapper_base + pkg_entry;
+    uint64_t wrapper_npent = wrapper_base + npent_entry;
 
     unsigned char dispatch_patch[DLC_DIAG_DISPATCH_COPY];
     memset(dispatch_patch, 0x90, sizeof(dispatch_patch));
@@ -2055,17 +2082,27 @@ static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
     pkg_patch[10] = 0xff;
     pkg_patch[11] = 0xe0;
 
+    unsigned char npent_patch[DLC_DIAG_NPENT_COPY];
+    memset(npent_patch, 0x90, sizeof(npent_patch));
+    npent_patch[0] = 0x48;
+    npent_patch[1] = 0xb8;
+    memcpy(npent_patch + 2, &wrapper_npent, sizeof(wrapper_npent));
+    npent_patch[10] = 0xff;
+    npent_patch[11] = 0xe0;
+
     if(phys_copyin(dispatch_site, dispatch_patch, sizeof(dispatch_patch),
                    dmap, cr3)
     || phys_copyin(mount_site, prologue_patch, sizeof(prologue_patch),
                    dmap, cr3)
-    || phys_copyin(pkg_site, pkg_patch, sizeof(pkg_patch), dmap, cr3))
+    || phys_copyin(pkg_site, pkg_patch, sizeof(pkg_patch), dmap, cr3)
+    || phys_copyin(npent_site, npent_patch, sizeof(npent_patch), dmap, cr3))
         return shellcore_fpkg_fail("dlc diag: hook patch failed");
     klog_printf("kstuff-ng: dlc diag hooks installed "
-                "disp=+0x%lx mount=+0x%lx pkg=+0x%lx wrapper=0x%lx data=0x%lx\n",
+                "disp=+0x%lx mount=+0x%lx pkg=+0x%lx npent=+0x%lx wrapper=0x%lx data=0x%lx\n",
                 (unsigned long)DLC_DIAG_DISPATCH_OFFSET,
                 (unsigned long)DLC_DIAG_MOUNT_OFFSET,
                 (unsigned long)DLC_DIAG_PKG_OFFSET,
+                (unsigned long)DLC_DIAG_NPENT_OFFSET,
                 (unsigned long)wrapper_base,
                 (unsigned long)data_base);
     return 0;

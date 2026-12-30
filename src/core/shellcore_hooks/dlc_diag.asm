@@ -27,6 +27,10 @@ default rel
 %define MOUNT_SLOTS_PTR         0x11223344556677A4
 %define PKG_COUNTER_PTR         0x11223344556677A5
 %define PKG_SLOTS_PTR           0x11223344556677A6
+%define NP_ORIG_PTR             0x1122334455667794
+%define NP_ENTRY_MARKER         0x1122334455667784
+%define NP_COUNTER_PTR          0x11223344556677A7
+%define NP_SLOTS_PTR            0x11223344556677A8
 
 ; Trace values used (arg0/stage >= 10 is logged by control_fpkg_plaintext_request):
 ;   20 AppContent dispatcher entry (value = command id in EDX at 0x17a0)
@@ -35,12 +39,16 @@ default rel
 ;   23 MountAddcont return (value = return status)
 ;   24 AddcontMountPkg entry (value = r9d)
 ;   25 AddcontMountPkg return (value = return status)
+;   30 NpEntitlementAccess dispatcher entry (value = command id in EDX at 0x6da20)
+;   31 NpEntitlementAccess dispatcher return (value = return status)
 %define STAGE_DISPATCH_IN       20
 %define STAGE_DISPATCH_OUT      21
 %define STAGE_MOUNT_IN          22
 %define STAGE_MOUNT_OUT         23
 %define STAGE_PKG_IN            24
 %define STAGE_PKG_OUT           25
+%define STAGE_NP_IN             30
+%define STAGE_NP_OUT            31
 
 fpkg_control_diag:
     sub rsp, 8
@@ -120,6 +128,19 @@ dispatch_tramp:
     mov r11, [dispatch_orig_ptr]
     jmp r11
 dispatch_orig_ptr: dq DISPATCH_ORIG_PTR
+
+; NpEntitlementAccess IPMI command dispatcher adapter (original vtable entry
+; 0x6da20): first 16 bytes replayed in npent_tramp, jump back to +16 (0x6da30).
+DIAG_HOOK_ENTRY npent, STAGE_NP_IN, edx, NP_ENTRY_MARKER, STAGE_NP_OUT, NP_COUNTER_PTR, NP_SLOTS_PTR
+npent_tramp:
+    mov rax, r9
+    mov r9d, dword [rsp + 8]
+    mov rdi, rsi
+    mov esi, edx
+    mov rdx, rcx
+    mov r11, [npent_orig_ptr]
+    jmp r11
+npent_orig_ptr: dq NP_ORIG_PTR
 
 ; sceProcessStarter::MountAddcont (0x8040f0): first 12 bytes are the
 ; push rbp/mov rbp/push r15..r12 prologue; jump back to +12.
