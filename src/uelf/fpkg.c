@@ -9,6 +9,7 @@
 #include "fpu.h"
 #include "fpkg-control.h"
 #include "fpkg-firmware-profile.h"
+#include "fpkg_keyed.h"
 #include "klogk.h"
 
 extern char sceSblServiceMailbox[];
@@ -81,6 +82,7 @@ static void reset_fpkg_transient_state(void)
                      __ATOMIC_RELEASE);
     __atomic_store_n(&shared_area.fpkg_plaintext_key_pairs_reserved, 0,
                      __ATOMIC_RELEASE);
+    fpkg_keyed_reset_transient();
 }
 
 /*
@@ -2275,7 +2277,10 @@ enum {
     FPKG_P2_IDX_CMAC_INDEX = 0xfe,
     /* "kms"+0x88 is the index bitmap (1 = free); qword 3 holds 0xc0..0xff and qword 4 starts at 0x100. */
     FPKG_P2_IDX_BITMAP_Q3 = 0x88 + 3 * 8,
-    FPKG_P2_IDX_RESERVED_ALL = 7,
+    /* Keyed FPKG indices 0x1c0..0x1ef are bits 0..47 of qword 7, four qwords above q3. */
+    FPKG_P2_IDX_KEYED_QWORD_OFFSET = 4,
+    FPKG_P2_IDX_KEYED_MASK = (1ull << 48) - 1,
+    FPKG_P2_IDX_RESERVED_ALL = 15,
     /* 14.22 0x8057f109/0x8057f154: r15 = [rbx+0x20] (pfs), handles at pfs+0x474/+0x478, outputs at [rbp-0x24] and rbx+0x3c. */
     FPKG_P2_IDX_CTX_PFS = 0x20,
     FPKG_P2_IDX_PFS_XTS_HANDLE = 0x474,
@@ -2296,6 +2301,7 @@ enum {
     FPKG_P2_IDX_FAIL_BUSY = 1 << 7,
     FPKG_P2_IDX_FAIL_FOREIGN = 1 << 8,
     FPKG_P2_IDX_FAIL_RELEASE = 1 << 9,
+    FPKG_P2_IDX_FAIL_KEYED = 1 << 10,
 };
 
 static void fpkg_p2_idx_fail(uint64_t failure)
@@ -2785,13 +2791,15 @@ static void fpkg_p2_reserve_indices(void)
     uint64_t* q3 = (uint64_t*)(DMEM
         + __atomic_load_n(&shared_area.gp_probe.idx_bitmap_pa,
                           __ATOMIC_ACQUIRE));
-    uint64_t* const qwords[3] = { q3, q3, q3 + 1 };
-    const uint64_t masks[3] = { 1ull << 62, 1ull << 63, 1ull };
+    uint64_t* const qwords[4] = { q3, q3, q3 + 1, q3 + FPKG_P2_IDX_KEYED_QWORD_OFFSET };
+    const uint64_t masks[4] = { 1ull << 62, 1ull << 63, 1ull, FPKG_P2_IDX_KEYED_MASK };
     // Plain reads suffice to see that nothing has to be taken back.
     if(__atomic_load_n(&shared_area.gp_probe.idx_reserved, __ATOMIC_ACQUIRE)
                                               == FPKG_P2_IDX_RESERVED_ALL
     && !(__atomic_load_n(q3, __ATOMIC_ACQUIRE) & (masks[0] | masks[1]))
-    && !(__atomic_load_n(q3 + 1, __ATOMIC_ACQUIRE) & masks[2]))
+    && !(__atomic_load_n(q3 + 1, __ATOMIC_ACQUIRE) & masks[2])
+    && !(__atomic_load_n(q3 + FPKG_P2_IDX_KEYED_QWORD_OFFSET,
+                         __ATOMIC_ACQUIRE) & masks[3]))
         return;
     // Accept a free or poisoned word with any waiter flag set; keep those flags across the HELD window.
     uint64_t prev = __atomic_load_n(word, __ATOMIC_ACQUIRE);
@@ -2811,7 +2819,7 @@ static void fpkg_p2_reserve_indices(void)
     uint64_t reserved = __atomic_load_n(&shared_area.gp_probe.idx_reserved,
                                         __ATOMIC_ACQUIRE);
     uint64_t failure = 0;
-    for(int i = 0; i < 3; i++)
+    for(int i = 0; i < 4; i++)
     {
         uint64_t bit = 1ull << i;
         if(__atomic_load_n(qwords[i], __ATOMIC_ACQUIRE) & masks[i])
@@ -2826,7 +2834,8 @@ static void fpkg_p2_reserve_indices(void)
             reserved |= bit;
         }
         else if(!(reserved & bit))
-            failure |= FPKG_P2_IDX_FAIL_FOREIGN;
+            failure |= i == 3 ? FPKG_P2_IDX_FAIL_KEYED
+                              : FPKG_P2_IDX_FAIL_FOREIGN;
     }
     __atomic_store_n(&shared_area.gp_probe.idx_reserved, reserved,
                      __ATOMIC_RELEASE);
@@ -2860,6 +2869,22 @@ static void fpkg_p2_reserve_indices(void)
     }
     if(failure)
         fpkg_p2_idx_fail(failure);
+}
+
+/* Ensure the keyed index range is out of the native bitmap and still clear. */
+int fpkg_p2_keyed_indices_ready(void)
+{
+    if(!fpkg_p2_idx_cache_pa())
+        return 0;
+    fpkg_p2_reserve_indices();
+    if((__atomic_load_n(&shared_area.gp_probe.idx_reserved, __ATOMIC_ACQUIRE) &
+        (1ull << 3)) == 0)
+        return 0;
+    uint64_t* q = (uint64_t*)(DMEM
+        + __atomic_load_n(&shared_area.gp_probe.idx_bitmap_pa,
+                          __ATOMIC_ACQUIRE));
+    return !(__atomic_load_n(q + FPKG_P2_IDX_KEYED_QWORD_OFFSET,
+                             __ATOMIC_ACQUIRE) & FPKG_P2_IDX_KEYED_MASK);
 }
 
 static struct kstuff_fpkg_scope* fpkg_p2_current_scope(void)
