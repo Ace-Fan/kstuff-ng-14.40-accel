@@ -261,6 +261,30 @@ class LogDiagnosticsTests(unittest.TestCase):
         self.assertEqual(report.p3_verify_xo_unlisted, 0)
         self.assertEqual(report.p3_verify_xo_values, [])
 
+    def test_native_sbl_handle_collision_and_urgent_klogk_marker(self) -> None:
+        collision_sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff9999",
+            "1.1 kstuff-ng: DIAG fwver=0x1423; entering CFI/int3-hook setup",
+            "1.2 kstuff-ng: DIAG P3 relay start (deny=0 noxo=1 file=1 writer=0 klog=0)",
+            "2.0 kstuff-k: #10 t=91974 crypto rejected fake handle op=89132000 handle=1348d70e src=fffff6f543b30000 dst=2d00 len=5a0 pos=0 keys=0",
+            "2.1 kstuff-k: #11 t=91975 crypto rejected fake handle op=82108800 handle=13ff9b66 src=ffffff8094940000 dst=ffffff8094940000 len=8 pos=100 keys=3",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, collision_sample)
+        self.assertEqual(report.p3_config["file"], 1)
+        codes = {f["code"] for f in report.findings}
+        self.assertIn("crypto_native_handle_collision", codes)
+        self.assertNotIn("crypto_urgent_failure", codes)
+
+        urgent_sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffffaaaa",
+            "1.1 kstuff-ng: DIAG fwver=0x1423; entering CFI/int3-hook setup",
+            "2.0 kstuff-k: #12 t=91976 ! crypto xts failed op=82108000 handle=13000101 src=0 dst=0 len=8 pos=0 keys=3",
+            "2.1 kstuff-k: #13 t=91977 ! P3 block refused id=2 out=4000 staged=2000 dst=1000 src=2000",
+        ]
+        urgent_report = analyze_kstuff_log.analyze_session(1, urgent_sample)
+        urgent_codes = {f["code"] for f in urgent_report.findings}
+        self.assertTrue({"crypto_urgent_failure", "p3_block_refused"}.issubset(urgent_codes))
+
 
 if __name__ == "__main__":
     unittest.main()

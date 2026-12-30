@@ -69,6 +69,7 @@ _RE_R0GDB_RESTORE_AFFINITY_FAIL = re.compile(
 _RE_CRYPTO_URGENT_FAIL = re.compile(
     r"kstuff-k:.*?crypto\s+((?:unreadable message=|rejected fake handle|fpu enter failed|xts failed|hmac failed|mixed fake and native|resume push failed).*)$"
 )
+_RE_CRYPTO_REJECTED_HANDLE = re.compile(r"rejected fake handle\b.*?\bhandle=([0-9a-fA-F]+)")
 _RE_P3_BLOCK_REFUSED = re.compile(r"kstuff-k:.*?(P3 block refused\s+.*)$")
 _RE_P3_CTX_ALIAS = re.compile(r"kstuff-k:.*?(P3 loadable ctx alias\s+.*)$")
 _RE_PPFSCLEANUP_WMESG = re.compile(r"wmesg=ppfscleanup")
@@ -133,6 +134,21 @@ class SessionReport:
     s3_orig_captured: int = 0
     findings: list[dict[str, str]] = field(default_factory=list)
     last_lines: list[str] = field(default_factory=list)
+
+
+def _native_sbl_collision_handle(detail: str) -> str | None:
+    """Return formatted handle if a rejected-fake-handle line is a random native SBL 0x13 collision."""
+    m = _RE_CRYPTO_REJECTED_HANDLE.search(detail)
+    if not m:
+        return None
+    h = int(m.group(1), 16)
+    if ((h >> 24) & 0xFF) != 0x13:
+        return None
+    gen = (h >> 8) & 0xFFFF
+    slot = h & 0xFF
+    if slot > 63 or gen >= 0x1000:
+        return f"0x{h:08x}"
+    return None
 
 
 def _add_finding(
@@ -201,6 +217,8 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
     saw_post_wake_eio: str | None = None
     saw_cleanup_err40 = False
     saw_cleanup_emulated_after_err40 = False
+    native_sbl_collisions = 0
+    native_sbl_collision_handles: list[str] = []
     saw_wmesg_ppfscleanup = False
     segv_fault: str | None = None
     segv_rip: str | None = None
@@ -461,12 +479,19 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
                 f"r0gdb_restore_affinity failed {m.group(1)}".strip(),
             )
         if m := _RE_CRYPTO_URGENT_FAIL.search(line):
-            _add_finding(
-                report,
-                "crypto_urgent_failure",
-                "PR #40 diagnostics",
-                m.group(1).strip(),
-            )
+            detail = m.group(1).strip()
+            collided = _native_sbl_collision_handle(detail)
+            if collided is not None:
+                native_sbl_collisions += 1
+                if collided not in native_sbl_collision_handles:
+                    native_sbl_collision_handles.append(collided)
+            else:
+                _add_finding(
+                    report,
+                    "crypto_urgent_failure",
+                    "PR #40 diagnostics",
+                    detail,
+                )
         if m := _RE_P3_BLOCK_REFUSED.search(line):
             _add_finding(
                 report,
@@ -597,11 +622,20 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
             f"DIAG P3 fself last_fail={report.p3_fself_last['last_fail']}",
         )
 
+    if native_sbl_collisions > 0:
+        _add_finding(
+            report,
+            "crypto_native_handle_collision",
+            "Native SBL 0x13 prefix collision (harmless)",
+            f"rejected fake handle matched random native SBL handle(s) {', '.join(native_sbl_collision_handles)} "
+            f"({native_sbl_collisions}x); build predates is_issued_fake_handle()",
+        )
+
     if report.p3_file_drop_max > 0:
         _add_finding(
             report,
             "p3_file_log_drop",
-            "Issue #43 / PR #44 (KSTUFF_P3_FILE_LOG=0)",
+            "Issue #43 / PR #44 (KSTUFF_P3_FILE_LOG=1 minimal or 0 off)",
             f"/data/kstuff_p3.log queue dropped up to {report.p3_file_drop_max} line(s)",
         )
     if report.p3_klog_drop_max > 0:
@@ -615,7 +649,7 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
         _add_finding(
             report,
             "p3_fsync_slow",
-            "EchoStretch#118 / PR #44 (KSTUFF_P3_FILE_LOG=0)",
+            "EchoStretch#118 / PR #44 (minimal file log / throttled fsync)",
             f"/data/kstuff_p3.log fsync blocked up to {report.p3_fsync_slow_max_ms} ms",
         )
     if report.p3_lock_heals > 0:
