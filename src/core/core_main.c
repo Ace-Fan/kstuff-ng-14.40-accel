@@ -21,6 +21,7 @@
 #include <time.h>
 #include "r0gdb.h"
 #include "diag.h"
+#include "shellcore_scan.h"
 #include "offsets.h"
 #include "libkernel_getpid.h"
 #include "structs.h"
@@ -455,6 +456,106 @@ static int phys_copyout(void* dst, uint64_t vaddr, uint64_t sz,
     return 0;
 }
 
+/* Single-pass 2 MiB PML1 cache for read-only scans and per-build CR3 setup.
+ * Keep each instance local to one operation so stale translations never persist. */
+struct phys_walk_cache {
+    uint64_t va_2m_base;
+    uint64_t huge_phys_base;
+    uint64_t pml1[512];
+    int valid;
+    int is_huge;
+};
+
+static uint64_t virt2phys_cached(uintptr_t addr, uint64_t* phys_limit,
+                                 uint64_t dmap, uint64_t pml,
+                                 struct phys_walk_cache* cache)
+{
+    if(!cache)
+        return virt2phys(addr, phys_limit, dmap, pml);
+    if(!dmap) dmap = get_dmap_base();
+    if(!pml) pml = r0gdb_read_cr3();
+    const uint64_t va_2m = (uint64_t)addr & ~0x1fffffull;
+    if(!cache->valid || cache->va_2m_base != va_2m)
+    {
+        cache->valid = 0;
+        cache->is_huge = 0;
+        uint64_t cur = pml;
+        for(int i = 39; i >= 21; i -= 9)
+        {
+            uint64_t entry = 0;
+            if(copyout(&entry, dmap + cur + (((uint64_t)addr & (0x1ffull << i)) >> (i - 3)), 8) != 8)
+                return UINT64_MAX;
+            if(!(entry & 1))
+                return UINT64_MAX;
+            if(entry & 128)
+            {
+                uint64_t phys = (entry & ((1ull << 52) - (1ull << i)))
+                              | ((uint64_t)addr & ((1ull << i) - 1));
+                cache->va_2m_base = va_2m;
+                cache->huge_phys_base = phys & ~0x1fffffull;
+                cache->is_huge = 1;
+                cache->valid = 1;
+                break;
+            }
+            cur = entry & ((1ull << 52) - (1ull << 12));
+        }
+        if(!cache->valid)
+        {
+            if(copyout(cache->pml1, dmap + cur, sizeof(cache->pml1)) != (ssize_t)sizeof(cache->pml1))
+                return UINT64_MAX;
+            cache->va_2m_base = va_2m;
+            cache->is_huge = 0;
+            cache->valid = 1;
+        }
+    }
+    if(cache->is_huge)
+    {
+        uint64_t phys = cache->huge_phys_base | ((uint64_t)addr & 0x1fffffull);
+        if(phys_limit) *phys_limit = (phys | 0x1fffffull) + 1;
+        return phys;
+    }
+    uint64_t pte = cache->pml1[((uint64_t)addr >> 12) & 0x1ffull];
+    if(!(pte & 1))
+        return UINT64_MAX;
+    uint64_t phys = (pte & ((1ull << 52) - (1ull << 12))) | ((uint64_t)addr & 0xfffull);
+    if(phys_limit) *phys_limit = (phys | 0xfffull) + 1;
+    return phys;
+}
+
+static int phys_copyout_cached(void* dst, uint64_t vaddr, uint64_t sz,
+                               uint64_t dmap, uint64_t pml,
+                               struct phys_walk_cache* cache)
+{
+    char* p_dst = dst;
+    uint64_t phys, phys_end;
+    while(sz)
+    {
+        phys = virt2phys_cached(vaddr, &phys_end, dmap, pml, cache);
+        if(phys == UINT64_MAX)
+            return -1;
+        size_t chk = phys_end - phys;
+        if(chk > 4096)
+            chk = 4096;
+        if(sz < chk)
+            chk = sz;
+        ssize_t copied = copyout(p_dst, dmap + phys, chk);
+        if(copied < 0 || (size_t)copied != chk)
+            return -1;
+        vaddr += chk;
+        p_dst += chk;
+        sz -= chk;
+    }
+    return 0;
+}
+
+static uint64_t diag_now_ms(void)
+{
+    struct timespec ts;
+    if(clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
 uint64_t find_empty_pml4_index(int idx)
 {
     uint64_t dmap = get_dmap_base();
@@ -489,13 +590,24 @@ static void build_uelf_shared_area_mapping(uint64_t pml1[512],
     || user_address + SHARED_AREA_SIZE > uelf_virt_base + 0x200000)
         die();
 
+    struct phys_walk_cache* cache = mmap(0, sizeof(*cache),
+                                         PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANON, -1, 0);
+    struct phys_walk_cache* active = (cache == MAP_FAILED) ? 0 : cache;
+    if(active)
+        active->valid = 0;
+
     uint64_t pte = (user_address - uelf_virt_base) >> 12;
     for(uint64_t offset = 0; offset < SHARED_AREA_SIZE; offset += 4096)
     {
-        uint64_t phys = virt2phys_or_die(kernel_address + offset, 0,
-                                        dmap, cr3);
+        uint64_t phys = virt2phys_cached(kernel_address + offset, 0,
+                                         dmap, cr3, active);
+        if(phys == UINT64_MAX)
+            die();
         pml1[pte + offset / 4096] = phys | 7;
     }
+    if(active)
+        munmap(active, sizeof(*active));
 }
 
 void build_uelf_cr3(uint64_t uelf_cr3, void* uelf_base[2],
@@ -1518,235 +1630,191 @@ enum kit_type kit = get_kit_type();
  * (31 C0): this sets eax to zero and makes the following je take its
  * zero-result branch. The scan is bounded to the text segment; the target
  * page is locked before the physical write. No match leaves code untouched. */
-static int scan_and_patch_sbl_deact_expired2(
-    int pid, uint64_t shellcore_base, uint64_t text_end,
-    uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked)
+struct rif_expiry_match_ctx {
+    uint64_t shellcore_base;
+    size_t scan_size;
+    uint64_t dmap;
+    uint64_t cr3;
+    struct phys_walk_cache* cache;
+    uint64_t site;
+    uint64_t dest;
+};
+
+static int match_rif_expiry_candidate(uint64_t cand, void* raw_ctx)
 {
-    const size_t CHUNK = 64 * 1024, CALL_LOOKBACK = 96;
-    if(text_end <= shellcore_base)
-        return -1;
-    size_t scan_size = text_end - shellcore_base;
-    if(scan_size > 32 * 1024 * 1024)
-        scan_size = 32 * 1024 * 1024;
-    unsigned char* buf = mmap(0, CHUNK,
-                              PROT_READ | PROT_WRITE,
-                              MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (buf == MAP_FAILED) return -1;
-
-    uint64_t target = 0;
-    for (size_t off = 0; off < scan_size && !target; off += CHUNK) {
-        size_t length = scan_size - off;
-        if(length > CHUNK)
-            length = CHUNK;
-        if(phys_copyout(buf, shellcore_base + off, length, dmap, cr3))
+    enum { WINDOW_MAX = 0x800 };
+    struct rif_expiry_match_ctx* ctx = raw_ctx;
+    unsigned char win[WINDOW_MAX];
+    size_t win_len = ctx->scan_size - (size_t)cand;
+    if(win_len > sizeof(win))
+        win_len = sizeof(win);
+    if(win_len < 24
+    || phys_copyout_cached(win, ctx->shellcore_base + cand, win_len,
+                           ctx->dmap, ctx->cr3, ctx->cache))
+        return 0;
+    int32_t rel;
+    memcpy(&rel, win + 7, sizeof(rel));
+    const int64_t jb_rel = 11 + (int64_t)rel;
+    if(jb_rel <= 0 || jb_rel >= (int64_t)win_len)
+        return 0;
+    for(size_t k = 11; k + 13 <= win_len; k++)
+    {
+        if(win[k] < 0x48 || win[k] > 0x4F || win[k + 1] != 0xC7)
             continue;
-
-        for (size_t i = 0; i + 5 < length; i++) {
-
-            if (buf[i] != 0x41 || buf[i+1] != 0xB8 || buf[i+2] != 0x0B ||
-                buf[i+3] != 0x00 || buf[i+4] != 0x94 || buf[i+5] != 0x80)
-                continue;
-
-            for (size_t j = (i > CALL_LOOKBACK ? i - CALL_LOOKBACK : 0);
-                 j < i; j++) {
-                if (buf[j] != 0xE8) continue;
-                for (size_t k = 5; k < 24 && j + k + 2 < i; k++) {
-                    size_t at = j + k;
-                    if(buf[at] == 0x85 && buf[at + 1] == 0xC0 &&
-                       ((at + 4 <= i && buf[at + 2] == 0x74) ||
-                        (at + 8 <= i && buf[at + 2] == 0x0F &&
-                         buf[at + 3] == 0x84))) {
-                        target = shellcore_base + off + at;
-                        break;
-                    }
-                }
-                if(target) break;
-            }
-            if (target) break;
-        }
+        if((win[k + 2] & 0xF8) != 0x80)
+            continue;
+        if(win[k + 3] != 0x00 || win[k + 4] != 0x13
+        || win[k + 5] != 0x01 || win[k + 6] != 0x00)
+            continue;
+        if(win[k + 7] | win[k + 8] | win[k + 9] | win[k + 10])
+            continue;
+        if(win[k + 11] != 0x31 || win[k + 12] != 0xC0)
+            continue;
+        ctx->site = cand;
+        ctx->dest = cand + k;
+        return 1;
     }
-    munmap(buf, CHUNK);
-    if (!target) return 0;
-
-    uint8_t cur[2];
-    if (phys_copyout(cur, target, 2, dmap, cr3)) return -1;
-    if (cur[0] == 0x31 && cur[1] == 0xC0) return 0;
-    if (cur[0] != 0x85 || cur[1] != 0xC0) return 0;
-
-    const uint8_t patch[2] = { 0x31, 0xC0 };
-    if(lock_shellcore_range(pid, target, sizeof(patch), locked) ||
-       phys_copyin(target, patch, sizeof(patch), dmap, cr3))
-        return -1;
     return 0;
 }
 
-/* SetEndTime lives at a different ShellCore offset on each firmware. Locate it
- * by bytes instead of a per-firmware address: `mov eax, 0x80e9000f
- * (SCE_RIFMGR_ERROR_EXPIRED); jb rel32` followed, in the same function, by
- * the no-time-limit success block `mov qword [reg+0x11300], 0; xor eax,eax`.
- * Redirect the expired branch to that block. Verified on 14.23 ShellCore
- * (0x80e3ba -> 0x80e47c); no match leaves ShellCore untouched. */
-static int scan_and_patch_rif_expiry(
+/* Single-pass scan over ShellCore .text (<= 4 KiB pipe reads + 2 MiB PML1 cache)
+ * covering kit sbl_deact_expired2, SetEndTime RIF expiry, and RifMgr ioctl result.
+ * Signatures are compiled with -O2 in shellcore_scan.c; patch application order and
+ * safety checks match the prior separate scanners. */
+static int scan_and_patch_shellcore_text(
     int pid, uint64_t shellcore_base, uint64_t text_end,
-    uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked)
+    uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked,
+    int want_sbl_deact)
 {
-    enum {
-        // copyout() rides the pipe buffer; keep each read below its capacity.
-        CHUNK = 4 * 1024,
-        OVERLAP = 64,
-        WINDOW_MAX = 0x800,
-        JB_OFFSET = 5,
-    };
+    enum { JB_OFFSET = 5 };
     if(text_end <= shellcore_base)
         return -1;
     size_t scan_size = text_end - shellcore_base;
     if(scan_size > 32 * 1024 * 1024)
         scan_size = 32 * 1024 * 1024;
-    unsigned char* buf = mmap(0, CHUNK + OVERLAP,
+    unsigned char* buf = mmap(0, SHELLCORE_SCAN_TAIL_KEEP + SHELLCORE_SCAN_CHUNK,
                               PROT_READ | PROT_WRITE,
                               MAP_PRIVATE | MAP_ANON, -1, 0);
     if(buf == MAP_FAILED)
         return -1;
+    struct phys_walk_cache* cache = mmap(0, sizeof(*cache),
+                                         PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANON, -1, 0);
+    struct phys_walk_cache* active_cache = (cache == MAP_FAILED) ? 0 : cache;
+    if(active_cache)
+        active_cache->valid = 0;
 
-    uint64_t site = 0, dest = 0;
-    for(size_t off = 0; off < scan_size && !site; off += CHUNK)
+    struct rif_expiry_match_ctx rif_ctx = {
+        .shellcore_base = shellcore_base,
+        .scan_size = scan_size,
+        .dmap = dmap,
+        .cr3 = cr3,
+        .cache = active_cache,
+    };
+    struct shellcore_scan_state st = {
+        .want_sbl_deact = want_sbl_deact,
+        .on_rif_expiry = match_rif_expiry_candidate,
+        .rif_expiry_ctx = &rif_ctx,
+    };
+
+    const uint64_t t0 = diag_now_ms();
+    size_t tail = 0;
+    for(size_t off = 0; off < scan_size; off += SHELLCORE_SCAN_CHUNK)
     {
         size_t primary = scan_size - off;
-        if(primary > CHUNK)
-            primary = CHUNK;
-        size_t length = primary + OVERLAP;
-        if(off + length > scan_size)
-            length = scan_size - off;
-        if(phys_copyout(buf, shellcore_base + off, length, dmap, cr3))
-            continue;
-
-        for(size_t i = 0; i + 11 <= primary; i++)
+        if(primary > SHELLCORE_SCAN_CHUNK)
+            primary = SHELLCORE_SCAN_CHUNK;
+        if(phys_copyout_cached(buf + tail, shellcore_base + off, primary,
+                               dmap, cr3, active_cache))
         {
-            if(buf[i] != 0xB8 || buf[i + 1] != 0x0F || buf[i + 2] != 0x00
-            || buf[i + 3] != 0xE9 || buf[i + 4] != 0x80
-            || buf[i + 5] != 0x0F || buf[i + 6] != 0x82)
-                continue;
-            const uint64_t cand = off + i;
-            unsigned char win[WINDOW_MAX];
-            size_t win_len = scan_size - cand;
-            if(win_len > sizeof(win))
-                win_len = sizeof(win);
-            if(win_len < 24
-            || phys_copyout(win, shellcore_base + cand, win_len, dmap, cr3))
-                continue;
-            int32_t rel;
-            memcpy(&rel, win + 7, sizeof(rel));
-            const int64_t jb_rel = 11 + (int64_t)rel;
-            if(jb_rel <= 0 || jb_rel >= (int64_t)win_len)
-                continue;
-            for(size_t k = 11; k + 13 <= win_len; k++)
+            tail = 0;
+            continue;
+        }
+        size_t total = tail + primary;
+        size_t base_off = off - tail;
+        shellcore_scan_window(buf, tail, total, base_off, &st);
+        tail = total < SHELLCORE_SCAN_TAIL_KEEP ? total : SHELLCORE_SCAN_TAIL_KEEP;
+        memmove(buf, buf + total - tail, tail);
+    }
+    const uint64_t scan_ms = diag_now_ms() - t0;
+    munmap(buf, SHELLCORE_SCAN_TAIL_KEEP + SHELLCORE_SCAN_CHUNK);
+    if(active_cache)
+        munmap(active_cache, sizeof(*active_cache));
+    klog_printf("kstuff-ng: DIAG S2b shellcore scan_ms=%lu bytes=0x%lx kit=%d\n",
+                (unsigned long)scan_ms, (unsigned long)scan_size, want_sbl_deact);
+
+    if(want_sbl_deact && st.sbl_deact_found)
+    {
+        uint64_t target = shellcore_base + st.sbl_deact_off;
+        uint8_t cur[2];
+        if(phys_copyout(cur, target, 2, dmap, cr3))
+        {
+            shellcore_fpkg_fail("kit ShellCore patch failed");
+            return -1;
+        }
+        if(cur[0] == 0x85 && cur[1] == 0xC0)
+        {
+            const uint8_t patch[2] = { 0x31, 0xC0 };
+            if(lock_shellcore_range(pid, target, sizeof(patch), locked)
+            || phys_copyin(target, patch, sizeof(patch), dmap, cr3))
             {
-                if(win[k] < 0x48 || win[k] > 0x4F || win[k + 1] != 0xC7)
-                    continue;
-                if((win[k + 2] & 0xF8) != 0x80)
-                    continue;
-                if(win[k + 3] != 0x00 || win[k + 4] != 0x13
-                || win[k + 5] != 0x01 || win[k + 6] != 0x00)
-                    continue;
-                if(win[k + 7] | win[k + 8] | win[k + 9] | win[k + 10])
-                    continue;
-                if(win[k + 11] != 0x31 || win[k + 12] != 0xC0)
-                    continue;
-                site = cand;
-                dest = cand + k;
-                break;
+                shellcore_fpkg_fail("kit ShellCore patch failed");
+                return -1;
             }
         }
     }
-    munmap(buf, CHUNK + OVERLAP);
-    if(!site)
-        return 0;
 
-    uint8_t cur[2];
-    if(phys_copyout(cur, shellcore_base + site + JB_OFFSET, 2, dmap, cr3))
-        return -1;
-    if(cur[0] == 0xE9)
-        return 0;
-    if(cur[0] != 0x0F || cur[1] != 0x82)
-        return 0;
-    const int64_t disp = (int64_t)dest
-                       - (int64_t)(site + JB_OFFSET + 5);
-    if(disp < -0x80000000ll || disp > 0x7fffffffll)
-        return 0;
-    const int32_t rel = (int32_t)disp;
-    uint8_t patch[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
-    memcpy(patch + 1, &rel, sizeof(rel));
-    if(lock_shellcore_range(pid, shellcore_base + site + JB_OFFSET,
-                            sizeof(patch), locked)
-    || phys_copyin(shellcore_base + site + JB_OFFSET, patch, sizeof(patch),
-                   dmap, cr3))
-        return -1;
-    klog_printf("kstuff-ng: DIAG RIF expiry bypass ShellCore+0x%lx -> +0x%lx\n",
-                (unsigned long)(site + JB_OFFSET), (unsigned long)dest);
-    return 0;
-}
-
-/* Every RifMgr ioctl result funnels through one mapping tail beginning with
- * `mov eax,edi; test edi,edi; js+1; ret; lea ecx,[rax-0x80000000]`. Retail
- * kernels reject the fake debug-RIF add-on there (StoreRif -> 0x80870003),
- * so ShellCore never persists the add-on licence and PlayGo never mounts the
- * DLC. Match the mapping tail by signature on every firmware; force success
- * only when the signature is unique, so an unknown layout is left alone. */
-static int scan_and_patch_rif_ioctl_result(
-    int pid, uint64_t shellcore_base, uint64_t text_end,
-    uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked)
-{
-    // copyout() rides the pipe buffer; 4 KiB chunks stay well below its size.
-    enum { CHUNK = 4 * 1024, OVERLAP = 32, SIG_LEN = 9 };
-    static const unsigned char sig[SIG_LEN] = {
-        0x89, 0xF8, 0x85, 0xFF, 0x78, 0x01, 0xC3, 0x8D, 0x88
-    };
-    if(text_end <= shellcore_base)
-        return -1;
-    size_t scan_size = text_end - shellcore_base;
-    if(scan_size > 32 * 1024 * 1024)
-        scan_size = 32 * 1024 * 1024;
-    unsigned char* buf = mmap(0, CHUNK + OVERLAP,
-                              PROT_READ | PROT_WRITE,
-                              MAP_PRIVATE | MAP_ANON, -1, 0);
-    if(buf == MAP_FAILED)
-        return -1;
-
-    uint64_t site = 0;
-    int matches = 0;
-    for(size_t off = 0; off < scan_size; off += CHUNK)
+    if(st.rif_expiry_found)
     {
-        size_t primary = scan_size - off;
-        if(primary > CHUNK)
-            primary = CHUNK;
-        size_t length = primary + OVERLAP;
-        if(off + length > scan_size)
-            length = scan_size - off;
-        if(phys_copyout(buf, shellcore_base + off, length, dmap, cr3))
-            continue;
-        for(size_t i = 0; i + SIG_LEN <= primary; i++)
+        uint8_t cur[2];
+        if(phys_copyout(cur, shellcore_base + rif_ctx.site + JB_OFFSET, 2, dmap, cr3))
         {
-            if(memcmp(buf + i, sig, sizeof(sig)) != 0)
-                continue;
-            matches++;
-            if(!site)
-                site = off + i;
+            shellcore_fpkg_fail("RIF expiry ShellCore patch failed");
+            return -1;
+        }
+        if(cur[0] == 0x0F && cur[1] == 0x82)
+        {
+            const int64_t disp = (int64_t)rif_ctx.dest
+                               - (int64_t)(rif_ctx.site + JB_OFFSET + 5);
+            if(disp >= -0x80000000ll && disp <= 0x7fffffffll)
+            {
+                const int32_t rel = (int32_t)disp;
+                uint8_t patch[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
+                memcpy(patch + 1, &rel, sizeof(rel));
+                if(lock_shellcore_range(pid, shellcore_base + rif_ctx.site + JB_OFFSET,
+                                        sizeof(patch), locked)
+                || phys_copyin(shellcore_base + rif_ctx.site + JB_OFFSET, patch,
+                               sizeof(patch), dmap, cr3))
+                {
+                    shellcore_fpkg_fail("RIF expiry ShellCore patch failed");
+                    return -1;
+                }
+                klog_printf("kstuff-ng: DIAG RIF expiry bypass ShellCore+0x%lx -> +0x%lx\n",
+                            (unsigned long)(rif_ctx.site + JB_OFFSET),
+                            (unsigned long)rif_ctx.dest);
+            }
         }
     }
-    munmap(buf, CHUNK + OVERLAP);
-    if(!site || matches != 1)
-    {
-        if(matches > 1)
-            klog_printf("kstuff-ng: DIAG RIF ioctl result bypass skipped: %d matches\n", matches);
-        return 0;
-    }
 
-    const uint8_t patch[3] = { 0x31, 0xC0, 0xC3 };
-    if(lock_shellcore_range(pid, shellcore_base + site, sizeof(patch), locked)
-    || phys_copyin(shellcore_base + site, patch, sizeof(patch), dmap, cr3))
-        return -1;
-    klog_printf("kstuff-ng: DIAG RIF ioctl result bypass ShellCore+0x%lx\n",
-                (unsigned long)site);
+    if(!st.rif_ioctl_found || st.rif_ioctl_matches != 1)
+    {
+        klog_printf("kstuff-ng: DIAG RIF ioctl result bypass skipped: %d matches\n",
+                    st.rif_ioctl_matches);
+    }
+    else
+    {
+        const uint8_t patch[3] = { 0x31, 0xC0, 0xC3 };
+        if(lock_shellcore_range(pid, shellcore_base + st.rif_ioctl_site,
+                                sizeof(patch), locked)
+        || phys_copyin(shellcore_base + st.rif_ioctl_site, patch,
+                       sizeof(patch), dmap, cr3))
+        {
+            shellcore_fpkg_fail("RIF ioctl ShellCore patch failed");
+            return -1;
+        }
+        klog_printf("kstuff-ng: DIAG RIF ioctl result bypass ShellCore+0x%lx\n",
+                    (unsigned long)st.rif_ioctl_site);
+    }
     return 0;
 }
 
@@ -1786,18 +1854,10 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
 
     struct shellcore_locked_pages locked = {0};
 
-    if(get_kit_type() != KIT_RETAIL &&
-       scan_and_patch_sbl_deact_expired2(pid, shellcore_base, text_end,
-                                         dmap, cr3, &locked))
-        return shellcore_fpkg_fail("kit ShellCore patch failed");
-
-    if(scan_and_patch_rif_expiry(pid, shellcore_base, text_end,
-                                 dmap, cr3, &locked))
-        return shellcore_fpkg_fail("RIF expiry ShellCore patch failed");
-
-    if(scan_and_patch_rif_ioctl_result(pid, shellcore_base, text_end,
-                                       dmap, cr3, &locked))
-        return shellcore_fpkg_fail("RIF ioctl ShellCore patch failed");
+    if(scan_and_patch_shellcore_text(pid, shellcore_base, text_end,
+                                     dmap, cr3, &locked,
+                                     get_kit_type() != KIT_RETAIL))
+        return -1;
 
     for(size_t i = 0; i < n_patches; i++)
     {
@@ -2478,6 +2538,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         (unsigned long)kdata_base, (unsigned long)offsets.malloc, (unsigned long)offsets.M_something,
         (unsigned long)offsets.sysents, (unsigned long)offsets.idt); diag_settle(150000);
     klog_printf("kstuff-ng: DIAG H2a calling first r0gdb_kmalloc(0x100)\n"); diag_settle(150000);
+    const uint64_t diag_h2_t0 = diag_now_ms();
     uint64_t first_kmalloc = r0gdb_kmalloc(0x100);
     klog_printf("kstuff-ng: DIAG H2b first r0gdb_kmalloc returned 0x%lx\n", (unsigned long)first_kmalloc); diag_settle(150000);
     for(int i = 2; i < 0x300; i += 2)
@@ -2485,7 +2546,8 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         r0gdb_kmalloc(0x100);
         if((i % 64) == 0) { klog_printf("kstuff-ng: DIAG H2loop i=%d ok\n", i); diag_settle(20000); }
     }
-    klog_printf("kstuff-ng: DIAG H3 kmalloc loop done\n"); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG H3 kmalloc loop done ms=%lu\n",
+                (unsigned long)(diag_now_ms() - diag_h2_t0)); diag_settle(120000);
     kmalloc_add_block(KMALLOC_CHUNK_SIZE);
     uint64_t comparison_table_base = (uint64_t)kmalloc(131072);
     klog_printf("kstuff-ng: DIAG H4 comparison_table alloc ok\n"); diag_settle(120000);
@@ -2616,6 +2678,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     uint64_t kelf_bases[NCPUS];
     uint64_t kelf_entries[NCPUS];
     uint64_t uelf_cr3s[NCPUS];
+    const uint64_t diag_h8_t0 = diag_now_ms();
     for(int cpu = 0; cpu < NCPUS; cpu++)
     {
         values[pcpu_idx] = PCPU(cpu, fwver);
@@ -2643,7 +2706,8 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         kelf_bases[cpu] = (uint64_t)kelf;
         kelf_entries[cpu] = (uint64_t)entry;
     }
-    klog_printf("kstuff-ng: DIAG H8 kelf/uelf built for all cpus; installing IDT/TSS hooks\n"); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG H8 kelf/uelf built for all cpus ms=%lu; installing IDT/TSS hooks\n",
+                (unsigned long)(diag_now_ms() - diag_h8_t0)); diag_settle(120000);
 #if KSTUFF_KELF_NO_TF
     // Sysent copies, the ShellCore sysentvec and later fpkg state are all allocated after the hooks go in; make sure one block holds them.
     {

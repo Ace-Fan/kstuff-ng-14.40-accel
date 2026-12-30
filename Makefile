@@ -143,6 +143,8 @@ kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_ALIAS_OBJ) Makefile $(FW_PATCH_SCRIPT
 	$(PYTHON) $(FW_PATCH_SCRIPT) $@
 
 CORE_CFLAGS := $(CFLAGS) -O0 -fno-stack-protector -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
+src/core/shellcore_scan.o: src/core/shellcore_scan.c src/core/shellcore_scan.h $(BUILD_CONFIG)
+	$(CC) $(CPPFLAGS) $(filter-out -O0,$(CORE_CFLAGS)) -O2 -c -o $@ $<
 # Keep the src/core rule before the generic %.o rule: GNU make 3.81 (macOS)
 # picks the first matching pattern rule, and core_main must build with
 # CORE_CFLAGS (-O0), not the default -Os.
