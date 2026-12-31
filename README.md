@@ -92,6 +92,7 @@ The 14.xx alias-L2 bootstrap uses an event-driven race spin instead of fixed 8 s
 | **14.xx FPKG** | Supported A53 profiles: **14.00, 14.10, 14.20, 14.22, 14.23, 14.40 and 14.42**, all installed through the alias-L2/DMA bootstrap. The legacy WRITE_MEMORY and MP4 far-write bootstrap paths are no longer present. |
 | **A53 layouts** | 14.00/14.10 verified against `a53_1400.elf` (shared layout); 14.20/14.22/14.23/14.40/14.42 use the 14.23 handler/dispatch placement and re-verify the live dispatch words at install time. |
 | **Console types** | Retail profile paths for the listed 14.xx firmware. |
+| **Encrypted FPKG key hook** | Enabled for all listed retail 14.00-14.42 profiles using the shared 14.xx a53io layout; the install preflight verifies the live A53 guard words before writing and the runtime table check validates the live kernel globals before any keyed mount. |
 
 The old pre-14.00 FPKG/A53 profiles and the `FPKG_FW_14_PLUS` build switch were removed with the legacy bootstrap backends. See the [firmware policy](include/fpkg-firmware-policy.h) and [firmware profiles](include/fpkg-firmware-profile.h).
 

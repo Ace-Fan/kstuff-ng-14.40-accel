@@ -2,18 +2,39 @@
 
 ## Goal
 
-Mount an encrypted retail FPKG (`PPSA31246`, FW 14.23) from its original ciphertext
-on disk. The pipeline stays the stock one: A53 reads the NVMe blocks, decrypts them
-with AES-XTS and feeds the ZCN decompressor. kstuff only provides the package key to
-the A53 engine and routes the synthetic XTS/CMAC indices it already uses for
-plaintext debug packages.
+Mount an encrypted retail FPKG (`PPSA31246`, FW 14.23 live-tested) from its original
+ciphertext on disk. The same mapping covers the retail 14.00, 14.10, 14.20, 14.22,
+14.40 and 14.42 profiles in this branch. The pipeline stays the stock one: A53 reads
+the NVMe blocks, decrypts them with AES-XTS and feeds the ZCN decompressor. kstuff
+only provides the package key to the A53 engine and routes the synthetic XTS/CMAC
+indices it already uses for plaintext debug packages.
 
 Nothing is converted to plaintext on disk, no package is repacked and no SBL/KMS
 raw-key command is used.
 
-## Verified platform facts (14.23)
+## Verified platform facts (14.23 primary, 14.00-14.42 shared mapping)
 
 All addresses below were checked against `a53_1423.elf` and `kernel_1423.elf`.
+The A53 hook addresses, stock guard words and BootConfig field are identical in the
+available images: `a53_1400.elf` (14.00/14.10), `a53_1423.elf` (14.20/14.22/14.23)
+and `a53_1440.elf` (14.40/14.42). The kernel `a53io` globals
+(`kdata+0x18b0ae0..0x18b0af0`, `kdata+0x18b16d8`) were checked against `kernel_1410`,
+`kernel_1422`, `kernel_1423`, `kernel_1440` and `kernel_1442`; 14.00 and 14.20 use our
+derived mapping from their adjacent 14.10 and 14.22/14.23 kernels in the same 14.xx
+data layout (no local kernel ELF for those two). Runtime guards still validate the
+mapping: the install preflight checks the A53 stock words and BootConfig words before
+writing, and `map_table` checks the live buffer, bus, ring size and PASID before any
+keyed mount.
+
+| Profile | Kernel `a53io` mapping | A53 image checked |
+|---------|------------------------|-------------------|
+| 14.00 | derived from 14.10 (same 14.xx layout) | `a53_1400.elf` (shared 14.00/14.10) |
+| 14.10 | checked on `kernel_1410.elf` | `a53_1400.elf` (shared 14.00/14.10) |
+| 14.20 | derived from 14.22/14.23 (same 14.xx layout) | `a53_1423.elf` (14.20-14.23 placement) |
+| 14.22 | checked on `kernel_1422.elf` | `a53_1423.elf` (14.20-14.23 placement) |
+| 14.23 | checked on `kernel_1423.elf`, live-tested | `a53_1423.elf` (14.20-14.23 placement) |
+| 14.40 | checked on `kernel_1440.elf` | `a53_1440.elf` |
+| 14.42 | checked on `kernel_1442.elf` | `a53_1440.elf` |
 
 ### A53
 
@@ -233,7 +254,7 @@ Known limitations of this phase:
   are restored on readiness after wake; a keyed package with an unverified A53
   hook fails closed and latches a critical reboot state. Live S3 wake testing is
   still required before treating rest mode as validated.
-- Only retail 14.23 enables the key hook.
+- Retail 14.00, 14.10, 14.20, 14.22, 14.23, 14.40 and 14.42 profiles enable the key hook. The install preflight still verifies every stock guard word on the live console before writing, and the runtime table check validates the live kernel globals, so a mismatching firmware stops safely.
 - The CNT KEYS entry (id 0x0010) verifier for the default debug passcode is
   read and checked before key derivation; a package built with a different
   passcode is rejected cleanly.

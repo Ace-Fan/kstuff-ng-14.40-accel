@@ -189,6 +189,44 @@ class FirmwareTablesTests(unittest.TestCase):
         self.assertEqual(seen_fws, sorted(seen_fws), "fpkg_firmware_profiles must be sorted for binary search")
         self.assertEqual(seen_fws, FW_14XX_HEX)
 
+    def test_keyed_fpkg_mapping_covers_every_14xx_profile(self) -> None:
+        keytab = (REPO_ROOT / "include/fpkg-keytab.h").read_text(encoding="utf-8")
+        macro = re.search(
+            r"#define\s+FPKG_KEYTAB_FIRMWARE_SUPPORTED\(fw\)(.*?)\n\n",
+            keytab,
+            re.S,
+        )
+        self.assertIsNotNone(macro)
+        supported = {
+            int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]+)U", macro.group(1))
+        }
+        self.assertEqual(supported, set(FW_14XX_HEX))
+
+        expected_globals = {
+            "FPKG_KEYTAB_KDATA_BUFFER_VA": "0x18b0ae0",
+            "FPKG_KEYTAB_KDATA_BUFFER_BUS": "0x18b0ae8",
+            "FPKG_KEYTAB_KDATA_RING_SIZE": "0x18b0af0",
+            "FPKG_KEYTAB_KDATA_PASID": "0x18b16d8",
+            "FPKG_KEYTAB_RING_SIZE": "0x199c0",
+            "FPKG_KEYTAB_A53_BASE_VA": "0x04e28008",
+        }
+        for name, value in expected_globals.items():
+            self.assertRegex(
+                keytab,
+                rf"#define\s+{name}\s+{re.escape(value)}\b",
+                f"{name} must match the shared 14.xx mapping",
+            )
+
+        hook_h = (REPO_ROOT / "src/fpkg/fpkg_key_hook.h").read_text(encoding="utf-8")
+        self.assertIn("target == FPKG_TARGET_RETAIL", hook_h)
+        self.assertIn("FPKG_KEYTAB_FIRMWARE_SUPPORTED(firmware >> 16)", hook_h)
+
+        core_main = (REPO_ROOT / "src/core/core_main.c").read_text(encoding="utf-8")
+        publish = core_main.index("fpkg_keyed.kdata")
+        window = core_main[max(0, publish - 500) : publish]
+        self.assertIn("FPKG_KEYTAB_FIRMWARE_SUPPORTED(fwver)", window)
+        self.assertIn("get_kit_type() == KIT_RETAIL", window)
+
     def test_a53_fpkg_and_msgbuf_profiles_invariants(self) -> None:
         fpkg_inc = (REPO_ROOT / "src/fpkg/fpkg_profiles.inc").read_text(encoding="utf-8")
         fws = [int(x, 16) for x in re.findall(r"\.firmware\s*=\s*(0x[0-9a-fA-F]+)U", fpkg_inc)]

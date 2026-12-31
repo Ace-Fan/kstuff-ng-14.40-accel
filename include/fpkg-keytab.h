@@ -16,11 +16,21 @@
 #define FPKG_KEYTAB_LAST_ID         0x1ee
 #define FPKG_KEYTAB_CMAC_ID         0xfe
 
-/* Only the firmware whose A53 image and kernel layout were checked here. */
-#define FPKG_KEYTAB_FIRMWARE_SUPPORTED(fw) ((fw) == 0x1423)
+/* Retail 14.00-14.42 profiles shipped by this branch. The A53 hook layout
+ * and guard words are identical across the three images checked here:
+ * 14.00/14.10 (a53_1400.elf), 14.20/14.22/14.23 (a53_1423.elf) and
+ * 14.40/14.42 (a53_1440.elf). The kernel a53io globals below match
+ * kernel_1410/1422/1423/1440/1442; the 14.00 and 14.20 entries use our
+ * derived mapping from their adjacent 14.10 and 14.22/14.23 kernels in the
+ * same 14.xx data layout. The live preflight and map_table checks reject a
+ * mismatch before any hook write or keyed mount. */
+#define FPKG_KEYTAB_FIRMWARE_SUPPORTED(fw) \
+    ((fw) == 0x1400U || (fw) == 0x1410U || (fw) == 0x1420U || \
+     (fw) == 0x1422U || (fw) == 0x1423U || (fw) == 0x1440U || \
+     (fw) == 0x1442U)
 
-/* Kernel data globals of the a53io buffer (same offsets on the supported
- * kernels), and the A53 view of the buffer. */
+/* Kernel data globals of the a53io buffer (same offsets on every 14.xx
+ * profile above), and the A53 view of the buffer. */
 #define FPKG_KEYTAB_KDATA_BUFFER_VA  0x18b0ae0
 #define FPKG_KEYTAB_KDATA_BUFFER_BUS 0x18b0ae8
 #define FPKG_KEYTAB_KDATA_RING_SIZE  0x18b0af0
