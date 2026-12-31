@@ -7,14 +7,12 @@
 #include <ps5/klog.h>
 
 #include "../include/r0gdb-bootstrap.h"
-#include "fpkg/fpkg_license.h"
 #include "fpkg/fpkg_manager.h"
 #include "shellui_patch.h"
 #include "core/diag.h"
 #include <ps5/kernel.h>
 #include "uelf/shared_area.h"
 #include "krw_lock.h"
-#include "utils.h"
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -334,16 +332,6 @@ int main(void)
         int db_rv = patch_app_db();
         *args->payloadout = db_rv;
         klog_printf("kstuff-ng: patch_app_db -> %d\n", db_rv);
-    }
-
-    if(fpkg_supported)
-    {
-        unsigned licenses = fpkg_license_repair();
-        klog_printf("kstuff-ng: license: %u added\n", licenses);
-        load_stamp("license repair");
-        if(licenses)
-            notify("Restored %u missing FPKG license%s. Locked DLC should work now.",
-                   licenses, licenses == 1 ? "" : "s");
     }
 
     klog_printf("kstuff-ng: main tid=%lu\n", (unsigned long)pthread_self());

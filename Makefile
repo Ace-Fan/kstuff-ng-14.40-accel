@@ -6,6 +6,8 @@ include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
 .DELETE_ON_ERROR:
 
 CFLAGS += -Wall -Werror -Os -g0
+# clang 23 treats the volatile-zero string offset idiom as an error under -Werror.
+CFLAGS += -Wno-string-plus-int
 # Emit header/.inc dependencies so edits to included files rebuild their
 # consumers. Without this, editing e.g. src/fpkg/fpkg_profiles.inc silently
 # leaves a stale object linked into kstuff.elf.
@@ -22,6 +24,9 @@ KSTUFF_RIK_PROBE ?= 0
 KSTUFF_DIAG_SKIP_SHELLCORE ?= 0
 # Pause after each load marker so klog survives a panic; costs ~7 s per load
 KSTUFF_DIAG_SLOW ?= $(KSTUFF_RIK_PROBE)
+# Strictly opt-in: mirror klog_printf to stdout (visible on the elfldr TCP
+# connection at port 9021).  When off (the default), klog_printf is untouched.
+KSTUFF_DIAG_STDOUT ?= 0
 # Diagnostic P3 variant (14.xx): FSELF loadSelfSegment/decryptSelfBlock/decryptMultipleSelfBlocks fail in place (no copy, no SAMU)
 KSTUFF_FSELF_P3_DENY ?= 0
 # 14.xx UELF kernel msgbuf logger ("kstuff-k: ..."); inactive at runtime below 14.00
@@ -31,6 +36,9 @@ KSTUFF_P3_FILE_LOG ?= 0
 KSTUFF_FSELF_P3_NOXO ?= 1
 CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_P3_FILE_LOG=$(KSTUFF_P3_FILE_LOG) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE)
 CPPFLAGS += -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW) -DKSTUFF_ALIAS_RACE_COPY_SIZE=$(KSTUFF_ALIAS_RACE_COPY_SIZE)
+ifneq ($(KSTUFF_DIAG_STDOUT),0)
+CPPFLAGS += -Dklog_printf=diag_klog_printf
+endif
 
 ifneq ($(KSTUFF_OBS),0)
 ifneq ($(KSTUFF_OBS),1)
@@ -73,12 +81,11 @@ FPKG_WRITE_IMAGES := $(FPKG_BUILD)/fpkg_bootstrap_worker.bin
 FPKG_WRITE_OBJ := $(FPKG_BUILD)/fpkg_write_embed.o
 FPKG_ALIAS_IMAGES := $(FPKG_BUILD)/fpkg_alias_worker.bin
 FPKG_ALIAS_OBJ := $(FPKG_BUILD)/fpkg_alias_embed.o
-FPKG_KEY_HOOK_IMAGE := $(FPKG_BUILD)/fpkg_key_hook.bin
-FPKG_KEY_HOOK_OBJ := $(FPKG_BUILD)/fpkg_key_hook_embed.o
 
 YASM   ?= yasm
 NASM   ?= nasm
 HOSTCC ?= gcc
+KELF_LD ?= $(HOSTCC)
 HOSTAR    ?= ar
 HOSTSTRIP ?= strip
 
@@ -98,8 +105,8 @@ LDLIBS := -lkernel \
 
 all: kstuff.elf
 
-kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(FPKG_KEY_HOOK_OBJ) Makefile
-	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(FPKG_KEY_HOOK_OBJ) $(BEARSSL_LIB) $(LDLIBS) -Wl,-s
+kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) Makefile
+	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(LDLIBS) -Wl,-s
 
 %.o: %.c $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
@@ -114,13 +121,13 @@ src/kelf.o: src/kelf.asm src/structs.inc $(BUILD_CONFIG)
 	$(YASM) -f elf64 -g dwarf2 $< -o $@
 
 src/kelf: src/kelf.o
-	$(HOSTCC) -nostdlib -shared $< -o $@
+	$(KELF_LD) -nostdlib -shared $< -o $@
 
 src/kelf_notf.o: src/kelf.asm src/kelf_notf.inc src/structs.inc $(BUILD_CONFIG)
 	$(YASM) -f elf64 -g dwarf2 -DKELF_NO_TF $< -o $@
 
 src/kelf_notf: src/kelf_notf.o
-	$(HOSTCC) -nostdlib -shared $< -o $@
+	$(KELF_LD) -nostdlib -shared $< -o $@
 
 src/blob_embed.o: src/blob_embed.c src/kelf src/kelf_notf src/uelf/uelf.bin $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
@@ -166,16 +173,6 @@ $(FPKG_BUILD)/fpkg_alias_worker.bin: src/fpkg/fpkg_alias_worker.S src/fpkg/fpkg_
 	$(FPKG_A53_OBJCOPY) -O binary --only-section=.text $(FPKG_BUILD)/fpkg_alias_worker.elf $@
 	@test $$(wc -c < $@) -eq 952
 
-$(FPKG_KEY_HOOK_OBJ): src/fpkg/fpkg_key_hook_embed.S $(FPKG_KEY_HOOK_IMAGE) $(BUILD_CONFIG) | $(FPKG_BUILD)
-	$(CC) $(CPPFLAGS) -DFPKG_KEY_HOOK_BIN='"$(FPKG_KEY_HOOK_IMAGE)"' -c $< -o $@
-
-# Linked at the address it is installed to: it branches to stock A53 code.
-$(FPKG_KEY_HOOK_IMAGE): src/fpkg/fpkg_key_hook.S src/fpkg/fpkg_key_hook.h include/fpkg-keytab.h | $(FPKG_BUILD)
-	$(FPKG_A53_CC) --target=aarch64-none-elf -Iinclude -Isrc/fpkg -x assembler-with-cpp -c $< -o $(FPKG_BUILD)/fpkg_key_hook.o
-	$(FPKG_A53_LD) --target=aarch64-none-elf -Wl,-e,fpkg_key_hook_start -Wl,-Ttext,0x04e5dd08 -nostdlib -o $(FPKG_BUILD)/fpkg_key_hook.elf $(FPKG_BUILD)/fpkg_key_hook.o
-	$(FPKG_A53_OBJCOPY) -O binary --only-section=.text $(FPKG_BUILD)/fpkg_key_hook.elf $@
-	@test $$(wc -c < $@) -eq 200
-
 # ---------------------------------------------------------------------------
 # Pinned crypto submodules
 # ---------------------------------------------------------------------------
@@ -198,10 +195,6 @@ modules:
 	test -f "$(BEARSSL_SENTINEL)" && test -f "$(ISAL_SENTINEL)"
 
 BEARSSL_LIB := $(BEARSSL)/build/libbearssl.a
-kstuff.elf: $(BEARSSL_LIB)
-# private: otherwise $(BUILD_CONFIG) could record this flag and force a rebuild.
-src/fpkg/fpkg_license.o: private CPPFLAGS += -iquote $(MODULE)
-src/fpkg/fpkg_license.o: | modules
 BEARSSL_CC  := $(HOSTCC) -nostdlib -nostdinc -isystem $(BSD_HDRS) -O3 -march=znver2 -g \
                 -ffreestanding -fno-stack-protector -ffunction-sections -fdata-sections -fvisibility=hidden \
                 -include "$(abspath $(MODULE)/overrides.h)"
@@ -229,6 +222,11 @@ ISAL_LIB    := $(ISA_L)/bin/isa-l_crypto.a
 ISAL_CFLAGS := -O3 -fPIC -ffunction-sections -fdata-sections -fno-stack-protector \
                -U_FORTIFY_SOURCE -DNO_COMPAT_ISAL_CRYPTO_API_2_24 -DSAFE_PARAM \
                -I$(ISA_L)/include
+# macOS / Clang needs -fdeclspec for __declspec(align) in isa-l headers;
+# GCC rejects the flag, so only add it when the host compiler is Clang.
+ifeq ($(findstring clang,$(HOSTCC)),clang)
+ISAL_CFLAGS += -fdeclspec
+endif
 ISAL_ASFLAGS := -f elf64 -D SAFE_DATA -I$(ISA_L)/ -I$(ISA_L)/include/ \
                 -I$(ISA_L)/aes/ -I$(ISA_L)/sha256_mb/ -I$(ISA_L)/intel-ipsec-mb/lib/
 ISAL_OBJS := $(ISAL_OBJDIR)/isa_l_crypto_ps5_minimal.o \
@@ -273,7 +271,7 @@ src/uelf/crt.o: src/uelf/crt.asm
 
 src/uelf/uelf: $(wildcard src/uelf/*.c) $(wildcard src/uelf/*.h) \
                include/structs.h \
-               include/fpkg-control.h include/fpkg-keytab.h include/fpkg-resume.h include/sha3_256.h \
+               include/fpkg-control.h include/fpkg-resume.h \
                include/fpkg-firmware-profile.h include/fpkg-firmware-policy.h \
                src/uelf/crt.o $(BEARSSL_LIB) $(ISAL_LIB) $(BUILD_CONFIG)
 	$(HOSTCC) -Wl,-Bsymbolic -Wl,-gc-sections -ffunction-sections -fdata-sections \
