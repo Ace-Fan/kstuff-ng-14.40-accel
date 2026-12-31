@@ -228,8 +228,11 @@ Offline checks completed:
 
 Known limitations of this phase:
 
-- Rest mode is refused while a keyed package is mounted or after a failed keyed
-  mount. Keyed resume shadow support is not implemented yet.
+- Rest mode is refused for the rest of the boot after a failed keyed mount.
+  A mounted keyed package now has resume-shadow support and its key-table entries
+  are restored on readiness after wake; a keyed package with an unverified A53
+  hook fails closed and latches a critical reboot state. Live S3 wake testing is
+  still required before treating rest mode as validated.
 - Only retail 14.23 enables the key hook.
 - The CNT KEYS entry (id 0x0010) verifier for the default debug passcode is
   read and checked before key derivation; a package built with a different
