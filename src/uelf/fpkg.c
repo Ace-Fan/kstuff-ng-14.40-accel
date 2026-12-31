@@ -853,15 +853,40 @@ int control_fpkg_plaintext_request(uint64_t magic, uint64_t mode,
             reset_fpkg_transient_state();
         int keyed_ready = (arg2 & KSTUFF_FPKG_READY_KEYED)
                           && shared_area.fpkg_keyed.kdata ? 1 : 0;
-        if(keyed_ready && fpkg_keyed_count()
-        && fpkg_keyed_restore_table())
+        const uint64_t keyed_active = fpkg_keyed_count();
+        if(keyed_active && !keyed_ready)
         {
-            KLOGK(KLOGK_URGENT, "P2 keyed table restore failed; readiness refused");
+            KLOGK(KLOGK_URGENT,
+                  "P2 keyed readiness refused: %lu active keyed mounts without a verified key hook",
+                  (unsigned long)keyed_active);
             __atomic_store_n(&shared_area.fpkg_keyed.ready, 0,
                              __ATOMIC_RELEASE);
             __atomic_store_n(&shared_area.fpkg_a53_patch_ready, 0,
                              __ATOMIC_RELEASE);
-            return EIO;
+            return EBUSY;
+        }
+        if(keyed_ready && keyed_active)
+        {
+            if(__atomic_load_n(&shared_area.fpkg_keyed.refused,
+                               __ATOMIC_ACQUIRE))
+            {
+                KLOGK(KLOGK_URGENT,
+                      "P2 keyed readiness refused: table support disabled");
+                __atomic_store_n(&shared_area.fpkg_keyed.ready, 0,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(&shared_area.fpkg_a53_patch_ready, 0,
+                                 __ATOMIC_RELEASE);
+                return EIO;
+            }
+            if(fpkg_keyed_restore_table())
+            {
+                KLOGK(KLOGK_URGENT, "P2 keyed table restore failed; readiness refused");
+                __atomic_store_n(&shared_area.fpkg_keyed.ready, 0,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(&shared_area.fpkg_a53_patch_ready, 0,
+                                 __ATOMIC_RELEASE);
+                return EIO;
+            }
         }
         __atomic_store_n(&shared_area.fpkg_keyed.ready, keyed_ready,
                          __ATOMIC_RELEASE);
@@ -3368,7 +3393,7 @@ int fpkg_p2_handle_cleanup_gp(uint64_t* regs, int reg)
                 failure = FPKG_P2_CLEANUP_FAIL_INDICES;
             else
             {
-                fpkg_keyed_quiesce(ctx);
+                fpkg_keyed_quiesce(ctx, td);
                 fpkg_outer_icv_disarm(ctx);
                 if(__atomic_load_n(&scope->p2_armed, __ATOMIC_ACQUIRE)
                    & FPKG_P2_CLEANUP_MOUNT)
@@ -3434,8 +3459,11 @@ static void fpkg_p2_finish_syscall(struct kstuff_fpkg_scope* scope)
     if(!scope)
         return;
     fpkg_p2_release_scope(scope);
+    const uint64_t td = __atomic_load_n(&scope->td, __ATOMIC_ACQUIRE);
+    if(td)
+        fpkg_keyed_finish_syscall(td);
     if(fpkg_p2_scope_is_temp(scope))
-        (void)leave_fpkg_scope(__atomic_load_n(&scope->td, __ATOMIC_ACQUIRE),
+        (void)leave_fpkg_scope(td,
                                __atomic_load_n(&scope->state, __ATOMIC_ACQUIRE) & FPKG_SCOPE_KIND_MASK);
 }
 
@@ -3447,6 +3475,9 @@ void fpkg_p2_syscall_exit(uint64_t flags)
         KLOGK(KLOGK_ROUTINE, "P2 exit flags=0x%lx", flags);
     if(flags & SYSCALL_EXIT_FPKG_P2_DISARM)
         fpkg_p2_finish_syscall(scope);
+    uint64_t td;
+    if(!copy_current_thread_from_pcpu_cached(&td))
+        fpkg_keyed_finish_syscall(td);
     if(flags & SYSCALL_EXIT_FPKG_P2_RESERVE)
         fpkg_p2_reserve_indices();
 }

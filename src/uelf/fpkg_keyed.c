@@ -74,7 +74,7 @@ uint64_t fpkg_keyed_count(void)
         uint64_t state =
             __atomic_load_n(&shared_area.fpkg_keyed.slots[i].state,
                             __ATOMIC_ACQUIRE);
-        count += state >= FPKG_KEYED_RESERVED && state <= FPKG_KEYED_INDEXED;
+        count += state >= FPKG_KEYED_RESERVED && state <= FPKG_KEYED_QUIESCED;
     }
     return count;
 }
@@ -227,8 +227,16 @@ int fpkg_keyed_reserve(uint64_t td, const uint8_t entry[FPKG_KEYTAB_ENTRY_SIZE],
         uint64_t state = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
         if(state == FPKG_KEYED_FREE)
         {
+            uint64_t expected = FPKG_KEYED_FREE;
+            if(!__atomic_compare_exchange_n(&slot->state, &expected,
+                                            FPKG_KEYED_RESERVED, 0,
+                                            __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE))
+                continue;
             if(!is_zero(cell, FPKG_KEYTAB_ENTRY_SIZE))
             {
+                __atomic_store_n(&slot->state, FPKG_KEYED_FREE,
+                                 __ATOMIC_RELEASE);
                 refuse(FPKG_KEYTAB_FAIL_FOREIGN);
                 return ENXIO;
             }
@@ -236,8 +244,6 @@ int fpkg_keyed_reserve(uint64_t td, const uint8_t entry[FPKG_KEYTAB_ENTRY_SIZE],
             write_entry(cell, entry);
             __atomic_store_n(&slot->ctx, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&slot->td, td, __ATOMIC_RELEASE);
-            __atomic_store_n(&slot->state, FPKG_KEYED_RESERVED,
-                             __ATOMIC_RELEASE);
             if(out)
                 *out = slot;
             KLOGK(KLOGK_ROUTINE, "P2 keyed reserve slot=%lu td=%lx",
@@ -278,19 +284,34 @@ void fpkg_keyed_finish_mount(uint64_t td, int failed)
               "P2 keyed mount did not complete cleanly; rest mode is off until reboot");
 }
 
-void fpkg_keyed_quiesce(uint64_t ctx)
+void fpkg_keyed_quiesce(uint64_t ctx, uint64_t td)
 {
     if(!ctx)
         return;
     for(size_t i = 0; i < FPKG_KEYTAB_ENTRIES; i++)
     {
         struct kstuff_fpkg_keyed_slot* slot = &shared_area.fpkg_keyed.slots[i];
-        if(__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == FPKG_KEYED_INDEXED &&
-           __atomic_load_n(&slot->ctx, __ATOMIC_ACQUIRE) == ctx)
+        uint64_t expected = FPKG_KEYED_INDEXED;
+        if(__atomic_load_n(&slot->ctx, __ATOMIC_ACQUIRE) != ctx)
+            continue;
+        if(__atomic_compare_exchange_n(&slot->state, &expected,
+                                       FPKG_KEYED_QUIESCED, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         {
-            wipe_slot(slot);
+            __atomic_store_n(&slot->td, td, __ATOMIC_RELEASE);
             return;
         }
+    }
+}
+
+void fpkg_keyed_finish_syscall(uint64_t td)
+{
+    for(size_t i = 0; i < FPKG_KEYTAB_ENTRIES; i++)
+    {
+        struct kstuff_fpkg_keyed_slot* slot = &shared_area.fpkg_keyed.slots[i];
+        if(__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == FPKG_KEYED_QUIESCED &&
+           __atomic_load_n(&slot->td, __ATOMIC_ACQUIRE) == td)
+            wipe_slot(slot);
     }
 }
 

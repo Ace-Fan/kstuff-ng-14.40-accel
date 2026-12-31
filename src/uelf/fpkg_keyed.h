@@ -18,6 +18,8 @@ enum {
     FPKG_KEYED_INDEXING,
     /* The a53io ctx holds the index: reads can use the entry at any time. */
     FPKG_KEYED_INDEXED,
+    /* cleanup_a53io_pkg_keys took the index away; the unmount syscall still runs. */
+    FPKG_KEYED_QUIESCED,
 };
 
 /* kstuff_fpkg_keyed.refused */
@@ -53,7 +55,9 @@ int fpkg_keyed_entry_from_key(const uint8_t key[32],
 /* ShellCore's mount call returned: keeps a mounted package, releases the rest. */
 void fpkg_keyed_finish_mount(uint64_t td, int failed);
 /* cleanup_a53io_pkg_keys took the index out of the ctx. */
-void fpkg_keyed_quiesce(uint64_t ctx);
+void fpkg_keyed_quiesce(uint64_t ctx, uint64_t td);
+/* The thread's unmount syscall is over: wipe slots quiesced by that thread. */
+void fpkg_keyed_finish_syscall(uint64_t td);
 /* Drops mounts still in progress; mounted slots stay. */
 void fpkg_keyed_reset_transient(void);
 
