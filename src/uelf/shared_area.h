@@ -472,6 +472,8 @@ struct kstuff_fpkg_plaintext_staging
     uint8_t superblock[0x5a0];
     /* Embedded CNT header: content id at +0x40 is needed for native debug FPKG key derivation. */
     uint8_t cnt_header[0x100];
+    /* Passcode verifier read from the embedded CNT KEYS entry. */
+    uint8_t verifier[0x20];
 };
 
 /* An encrypted FPKG and its key table entry; the slot number is the entry
@@ -989,8 +991,8 @@ _Static_assert(SHARED_FPKG_SCOPE_SLOTS <= 8, "cleanup mutex poison slot mask req
 #define KSTUFF_FAKE_KEY_GENS_SIZE sizeof(struct kstuff_fake_key_gens)
 #define KSTUFF_FPKG_KEYED_SIZE sizeof(struct kstuff_fpkg_keyed)
 #if KSTUFF_OBS
-_Static_assert(sizeof(struct shared_area_layout) == 14464 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FPKG_KEYED_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_KLOGK_SIZE + KSTUFF_FAKE_KEY_GENS_SIZE, "unexpected shared_area size");
+_Static_assert(sizeof(struct shared_area_layout) == 14496 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FPKG_KEYED_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_KLOGK_SIZE + KSTUFF_FAKE_KEY_GENS_SIZE, "unexpected shared_area size");
 #else
-_Static_assert(sizeof(struct shared_area_layout) == 8296 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FPKG_KEYED_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_KLOGK_SIZE + KSTUFF_FAKE_KEY_GENS_SIZE, "unexpected non-OBS shared_area size");
+_Static_assert(sizeof(struct shared_area_layout) == 8328 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FPKG_KEYED_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_KLOGK_SIZE + KSTUFF_FAKE_KEY_GENS_SIZE, "unexpected non-OBS shared_area size");
 #endif
 _Static_assert(sizeof(struct shared_area_layout) <= SHARED_AREA_SIZE, "shared_area must fit in configured mapping");

@@ -40,6 +40,9 @@ struct crypto_request_cache
 int pfs_derive_fake_keys(const uint8_t* p_eekpfs, const uint8_t* crypt_seed, uint8_t* ek, uint8_t* sk);
 int pfs_derive_native_keys(const uint8_t content_id[48], const uint8_t seed[16],
                            uint8_t ek[32], uint8_t sk[32]);
+int pfs_derive_native_keys_verify(const uint8_t content_id[48], const uint8_t seed[16],
+                                  const uint8_t verifier[32],
+                                  uint8_t ek[32], uint8_t sk[32]);
 int pfs_hmac_virtual(struct crypto_request_cache* cache, uint8_t* out, int key_id, const uint8_t* key,
                      uint64_t data, size_t data_size);
 int pfs_hmac_virtual_fpu_held(struct crypto_request_cache* cache, uint8_t* out, int key_id, const uint8_t* key,

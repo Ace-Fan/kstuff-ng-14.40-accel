@@ -41,8 +41,9 @@ enum {
     FPKG_FIH_SIZE = 0x1000,
     FPKG_SUPERBLOCK_SIZE = 0x5a0,
     FPKG_CNT_HEADER_SIZE = 0x100,
+    FPKG_CNT_VERIFIER_SIZE = 0x20,
     FPKG_STAGING_SIZE = FPKG_FIH_SIZE + FPKG_SUPERBLOCK_SIZE
-                      + FPKG_CNT_HEADER_SIZE,
+                      + FPKG_CNT_HEADER_SIZE + FPKG_CNT_VERIFIER_SIZE,
     FPKG_CONTROL_BEGIN = 1,
     FPKG_CONTROL_WRITE = 2,
     FPKG_CONTROL_CHECK = 3,
@@ -523,6 +524,7 @@ static int begin_current_fpkg_plaintext_staging(uint64_t td)
     memset(staging->fih, 0, sizeof(staging->fih));
     memset(staging->superblock, 0, sizeof(staging->superblock));
     memset(staging->cnt_header, 0, sizeof(staging->cnt_header));
+    memset(staging->verifier, 0, sizeof(staging->verifier));
     __atomic_store_n(&staging->bytes_written, 0, __ATOMIC_RELEASE);
     return 0;
 }
@@ -563,10 +565,17 @@ static int write_current_fpkg_plaintext_staging(uint64_t td,
     {
         memcpy(staging->superblock + (offset - FPKG_FIH_SIZE), chunk, size);
     }
-    else
+    else if(offset < FPKG_FIH_SIZE + FPKG_SUPERBLOCK_SIZE + FPKG_CNT_HEADER_SIZE)
     {
         memcpy(staging->cnt_header
                    + (offset - FPKG_FIH_SIZE - FPKG_SUPERBLOCK_SIZE),
+               chunk, size);
+    }
+    else
+    {
+        memcpy(staging->verifier
+                   + (offset - FPKG_FIH_SIZE - FPKG_SUPERBLOCK_SIZE
+                      - FPKG_CNT_HEADER_SIZE),
                chunk, size);
     }
     __atomic_store_n(&staging->bytes_written, offset + size,
@@ -3799,10 +3808,12 @@ static uint64_t fpkg_p2_emulate_verify_image(uint64_t* regs)
         char cid_text[49] = {0};
         memcpy(cid_text, content_id, content_len < 48 ? content_len : 48);
         uint8_t ek[32], sk[32];
-        if(!pfs_derive_native_keys(content_id, staging->superblock + 0x370,
-                                   ek, sk))
+        if(!pfs_derive_native_keys_verify(content_id,
+                                          staging->superblock + 0x370,
+                                          staging->verifier, ek, sk))
         {
-            KLOGK(KLOGK_URGENT, "P2 native key derive failed cid=%s", cid_text);
+            KLOGK(KLOGK_URGENT,
+                  "P2 native key derive/verifier failed cid=%s", cid_text);
             return FPKG_P2_FAIL_NATIVE_KEY;
         }
         if(fpkg_keyed_supported())

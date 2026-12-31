@@ -231,9 +231,9 @@ Known limitations of this phase:
 - Rest mode is refused while a keyed package is mounted or after a failed keyed
   mount. Keyed resume shadow support is not implemented yet.
 - Only retail 14.23 enables the key hook.
-- Passcode verification against the CNT KEYS entry is not performed; the debug
-  default passcode derivation is used as before. A non-default passcode package
-  would fail to mount with the key hook enabled.
+- The CNT KEYS entry (id 0x0010) verifier for the default debug passcode is
+  read and checked before key derivation; a package built with a different
+  passcode is rejected cleanly.
 - If the runtime BootConfig value at `0x04e28008` differs from
   `0x0001000010000000`, the key hook preflight stops before any write and the
   previous native path remains active.

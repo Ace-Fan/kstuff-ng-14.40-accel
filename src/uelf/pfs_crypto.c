@@ -228,6 +228,58 @@ exit:
     return ans;
 }
 
+int pfs_derive_native_keys_verify(const uint8_t content_id[48], const uint8_t seed[16],
+                                  const uint8_t verifier[32],
+                                  uint8_t ek[32], uint8_t sk[32])
+{
+    static const uint8_t passcode[32] = {
+        '0', '0', '0', '0', '0', '0', '0', '0',
+        '0', '0', '0', '0', '0', '0', '0', '0',
+        '0', '0', '0', '0', '0', '0', '0', '0',
+        '0', '0', '0', '0', '0', '0', '0', '0',
+    };
+    METRIC_INC(pfs_derive_calls);
+    if(uelf_fpu_enter())
+    {
+        METRIC_INC(pfs_derive_failures);
+        return 0;
+    }
+    int ans = 0;
+    uint8_t index_be[4] = {0, 0, 0, 1};
+    uint8_t index_hash[32], content_hash[32], ladder[96];
+    uint8_t ekpfs[32], check[32], base[32], message[20];
+    sha3_256(index_be, sizeof(index_be), index_hash);
+    sha3_256(content_id, 48, content_hash);
+    memcpy(ladder, index_hash, sizeof(index_hash));
+    memcpy(ladder + 32, content_hash, sizeof(content_hash));
+    memcpy(ladder + 64, passcode, sizeof(passcode));
+    sha3_256(ladder, sizeof(ladder), ekpfs);
+    sha3_256(ekpfs, sizeof(ekpfs), check);
+    for(size_t i = 0; i < sizeof(check); i++)
+        check[i] ^= ekpfs[i];
+    if(memcmp(check, verifier, sizeof(check)))
+        goto exit;
+    if(hmac_sha256_parts(ekpfs, seed, 16, NULL, 0, base))
+        goto exit;
+    uint32_t index = 1;
+    memcpy(message, &index, sizeof(index));
+    memcpy(message + 4, seed, 16);
+    if(hmac_sha256_parts(base, message, sizeof(message), NULL, 0, ek))
+        goto exit;
+    index = 2;
+    memcpy(message, &index, sizeof(index));
+    if(hmac_sha256_parts(base, message, sizeof(message), NULL, 0, sk))
+        goto exit;
+    ans = 1;
+exit:
+    uelf_fpu_exit();
+    if(ans)
+        METRIC_INC(pfs_derive_successes);
+    else
+        METRIC_INC(pfs_derive_failures);
+    return ans;
+}
+
 int pfs_hmac_virtual_fpu_held(struct crypto_request_cache* cache, uint8_t* out, int key_id, const uint8_t* key,
                               uint64_t data, size_t data_size)
 {
