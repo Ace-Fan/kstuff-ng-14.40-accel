@@ -1367,6 +1367,10 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
         }
         monitor->resume_requested = (int)request;
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
+        /* ShellCore only emits FPKG_RESUME_REQUEST after leaving S3; restore
+         * bit 0x04 so a timed-out non-awake denial never strands future
+         * re-validation or Rest Mode suspend gates. */
+        (void)restore_sleep_security_flag(monitor);
         if(state == ~0U)
             klog_printf("kstuff-ng: fpkg-resume: [!] denying resume request; system state unavailable\n");
         else
@@ -1567,7 +1571,7 @@ static void *power_monitor_main(void *arg)
                               (state != SYSTEM_STATE_WORKING &&
                                state != SYSTEM_STATE_MAIN_ON_STANDBY &&
                                !standby_request)));
-        if(working || state == SYSTEM_STATE_MAIN_ON_STANDBY)
+        if(working)
             monitor->awake_seen = 1;
         __atomic_store_n(&g_shutdown_in_progress, shutting_down, __ATOMIC_RELEASE);
         if(state != previous_state || status != previous_status)
@@ -1593,8 +1597,12 @@ static void *power_monitor_main(void *arg)
             continue;
         }
         if(was_shutting_down)
+        {
             klog_printf("kstuff-ng: lifecycle: left SHUTDOWN_ON_GOING; "
                         "monitor resumed state=%u\n", state);
+            if(working && monitor->security_flag_restore_pending)
+                (void)restore_sleep_security_flag(monitor);
+        }
         /* WORKING or MAIN_ON_STANDBY is published inside OnResume. Do not
          * start an A53 transaction there: it can occupy this sole request
          * consumer before ShellCore reaches the gate. Consume app-resume

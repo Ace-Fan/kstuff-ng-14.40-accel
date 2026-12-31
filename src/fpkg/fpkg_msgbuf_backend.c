@@ -196,8 +196,9 @@ static int alias_1423_read_and_check_stock(uint8_t *snapshot,
         ALIAS_1423_PRE_READ_SIZE);
     if (read_rc != 0) {
         free(pre);
-        klog_printf("kstuff-ng: fpkg: [!] alias-1423 pre-race read failed%s\n",
-                    read_rc == A53_ALIAS_NO_REPLY ? ": no reply" : "");
+        klog_printf("kstuff-ng: fpkg: [!] alias-1423 pre-race read failed%s (%s)\n",
+                    read_rc == A53_ALIAS_NO_REPLY ? ": no reply" : "",
+                    a53_transport_last_alias_error());
         return read_rc;
     }
     uint64_t l1 = 0, buf_desc = 0, test_desc = 0, exec_desc = 0, disp_desc = 0;

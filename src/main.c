@@ -355,20 +355,20 @@ int main(void)
     int shellui_rv = start_shellui_patch_thread(fpkg_supported);
     klog_printf("kstuff-ng: start_shellui_patch_thread -> %d\n", shellui_rv);
 
-    int fpkg_monitor_rv = 0;
-    if(fpkg_supported)
-    {
-        klog_printf("kstuff-ng: starting FPKG power monitor (async initial install)\n");
-        fpkg_monitor_rv = fpkg_manager_start_power_monitor();
-        klog_printf("kstuff-ng: fpkg_manager_start_power_monitor -> %d\n", fpkg_monitor_rv);
-    }
-
     if(args->payloadout && *args->payloadout == 0)
     {
         klog_printf("kstuff-ng: patching app db\n");
         int db_rv = patch_app_db();
         *args->payloadout = db_rv;
         klog_printf("kstuff-ng: patch_app_db -> %d\n", db_rv);
+    }
+
+    int fpkg_monitor_rv = 0;
+    if(fpkg_supported)
+    {
+        klog_printf("kstuff-ng: starting FPKG power monitor (async initial install)\n");
+        fpkg_monitor_rv = fpkg_manager_start_power_monitor();
+        klog_printf("kstuff-ng: fpkg_manager_start_power_monitor -> %d\n", fpkg_monitor_rv);
     }
 
     load_stamp("load complete");

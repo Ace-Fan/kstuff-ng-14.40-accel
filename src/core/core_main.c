@@ -52,7 +52,11 @@ void load_stamp(const char* phase)
     if(!first && __atomic_compare_exchange_n(&first_ms, &first, ms, 0,
                                              __ATOMIC_RELAXED, __ATOMIC_RELAXED))
         first = ms;
-    uint64_t prev = __atomic_exchange_n(&last_ms, ms, __ATOMIC_RELAXED);
+    uint64_t prev = __atomic_load_n(&last_ms, __ATOMIC_RELAXED);
+    while(ms > prev && !__atomic_compare_exchange_n(&last_ms, &prev, ms, 1,
+                                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+    {
+    }
     uint64_t total = ms >= first ? ms - first : 0;
     uint64_t delta = (prev && ms >= prev) ? ms - prev : 0;
     LOAD_LOG("kstuff-ng: LOAD t=%lums (+%lums) %s\n",
