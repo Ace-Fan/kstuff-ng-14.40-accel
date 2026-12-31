@@ -856,6 +856,9 @@ int control_fpkg_plaintext_request(uint64_t magic, uint64_t mode,
                              __ATOMIC_RELEASE);
             __atomic_store_n(&shared_area.fpkg_a53_patch_ready, 0,
                              __ATOMIC_RELEASE);
+            /* No keyed mount can legitimately be mid-handshake while the
+             * synthetic key range is disabled; reclaim interrupted slots. */
+            fpkg_keyed_reset_transient();
             return 0;
         }
         if(arg2 & KSTUFF_FPKG_READY_RESET_TRANSIENT)

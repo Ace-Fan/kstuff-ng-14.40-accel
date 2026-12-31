@@ -317,3 +317,12 @@ than a silent fallback while keyed slots exist.
 - A53 key hook/install: `src/fpkg/fpkg_key_hook.S`, `src/fpkg/fpkg_patch.c`
 - Shared layout/constants: `include/fpkg-keytab.h`, `include/fpkg-control.h`, `src/uelf/shared_area.h`
 - Baseline experiment: `src/uelf/npdrm.c`, `src/core/core_main.c`
+
+## Resolution log
+
+- A9: resolved in `0216716` (KMBP ioctl hijack and generic `SYS_ioctl` hook removed).
+- A1 (policy): resolved in `07cbbb1` (NO_SLEEP only for failed keyed mounts, resume/cancel pass, rejection before teardown).
+- A1 (resume), A2, A3: resolved in `b5f5c85` (keyed resume classification/validation, key-table restore on readiness, sticky `refused`).
+- A4, A5, A6: resolved in `7abcd52` (deferred wipe on syscall exit, atomic slot claim, readiness refusal without verified hook/table).
+- A7: resolved in `0e4ebe2` (CNT entry-keys verifier read and checked before derivation).
+- A10: resolved in the commit following this entry (transient keyed slots reclaimed on readiness disable).
