@@ -229,7 +229,7 @@ For [bug reports](https://github.com/Fenix46/kstuff-ng-14.xx/issues), include th
 
 Additional thanks to **[zecoxao](https://github.com/zecoxao)**, **[flatz](https://github.com/flatz)**, **[idlesauce](https://github.com/idlesauce)**, **[buzzer-re](https://github.com/buzzer-re)**, **[Al-Azif](https://github.com/Al-Azif)**, and everyone who contributed code, testing, and fixes to the historical project.
 
-**ElKerninoStuff 0.2.0 maintainers:** **[Fenix46](https://github.com/Fenix46)**, **BreadJS** and **[Miinnn98](https://github.com/Miinnn98)**.
+**ElKerninoStuff 0.2.0 maintainers:** **[Fenix46](https://github.com/Fenix46)**, **BreadJS** and **[Miinn](https://github.com/Miinn)**.
 
 Related work: [kstuff-lite](https://github.com/EchoStretch/kstuff-lite). Crypto dependencies: [BearSSL](https://www.bearssl.org/) and [Intel ISA-L Crypto](https://github.com/intel/isa-l_crypto).
 
