@@ -569,16 +569,27 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
     return 0;
 }
 
+static void report_no_sleep_refusal(void)
+{
+    static int keyed_sleep_logged;
+    if(keyed_sleep_logged)
+        return;
+    keyed_sleep_logged = 1;
+    klog_printf("kstuff-ng: fpkg-resume: keyed FPKG failed to mount; rest mode is off until reboot\n");
+    notify("A keyed FPKG failed to mount. Rest mode is off until you reboot.");
+}
+
 static int prepare_suspend_contexts(struct power_monitor_state *monitor)
 {
     uint64_t count = 0;
+    uint64_t active = 0;
     monitor->await_resume_request = 1;
     monitor->validation_required = 1;
     if(monitor->resume_mount_count || monitor->early_resume_armed ||
-       monitor->early_resume_failed || fpkg_manager_suspend())
+       monitor->early_resume_failed)
         return -1;
-    monitor->gate_closed = 1;
-    uint64_t active = 0;
+    /* A failed keyed mount keeps rest mode off for the rest of the boot.
+     * Reject before disabling readiness and the A53 transport. */
     if(query_fpkg_mounts(&active))
     {
         klog_printf("kstuff-ng: fpkg-resume: cannot query FPKG mounts before sleep\n");
@@ -586,13 +597,21 @@ static int prepare_suspend_contexts(struct power_monitor_state *monitor)
     }
     if(active & KSTUFF_FPKG_ACTIVE_NO_SLEEP)
     {
-        static int keyed_sleep_logged;
-        if(!keyed_sleep_logged)
-        {
-            keyed_sleep_logged = 1;
-            klog_printf("kstuff-ng: fpkg-resume: keyed FPKG mounted or failed; rest mode is off until reboot\n");
-            notify("A keyed FPKG is mounted or failed to mount. Rest mode is off until you reboot.");
-        }
+        report_no_sleep_refusal();
+        return -1;
+    }
+    if(fpkg_manager_suspend())
+        return -1;
+    monitor->gate_closed = 1;
+    active = 0;
+    if(query_fpkg_mounts(&active))
+    {
+        klog_printf("kstuff-ng: fpkg-resume: cannot re-query FPKG mounts before sleep\n");
+        return -1;
+    }
+    if(active & KSTUFF_FPKG_ACTIVE_NO_SLEEP)
+    {
+        report_no_sleep_refusal();
         return -1;
     }
     count = active & KSTUFF_FPKG_ACTIVE_COUNT_MASK;
@@ -1420,13 +1439,6 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
     monitor->await_resume_request = 0;
     uint64_t count = 0, active = 0;
     if(query_fpkg_mounts(&active))
-    {
-        monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
-        monitor->await_resume_request = 1;
-        complete_resume_gate_request(monitor, 0);
-        return;
-    }
-    if(active & KSTUFF_FPKG_ACTIVE_NO_SLEEP)
     {
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
         monitor->await_resume_request = 1;

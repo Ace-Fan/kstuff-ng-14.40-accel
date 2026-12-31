@@ -871,7 +871,7 @@ int control_fpkg_plaintext_request(uint64_t magic, uint64_t mode,
         *result = __atomic_load_n(
             &shared_area.fpkg_plaintext_key_pairs_outstanding,
             __ATOMIC_ACQUIRE);
-        if(fpkg_keyed_count() || fpkg_keyed_no_sleep())
+        if(fpkg_keyed_no_sleep())
             *result |= KSTUFF_FPKG_ACTIVE_NO_SLEEP;
         return 0;
     }
