@@ -16,6 +16,8 @@
  * keyed mount failed or cannot be resumed without a reboot. */
 #define KSTUFF_FPKG_ACTIVE_COUNT_MASK   0xffffffffULL
 #define KSTUFF_FPKG_ACTIVE_NO_SLEEP     0x100000000ULL
+/* Set while at least one keyed slot still owns its synthetic handles. */
+#define KSTUFF_FPKG_ACTIVE_KEYED        0x200000000ULL
 /* One base-game mount plus up to 255 mounted DLC packages. */
 #define KSTUFF_FPKG_RESUME_MAX_CONTEXTS 256U
 #define KSTUFF_FPKG_RESUME_CONTEXT_SIZE 0x1a0U

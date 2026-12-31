@@ -325,4 +325,6 @@ than a silent fallback while keyed slots exist.
 - A1 (resume), A2, A3: resolved in `b5f5c85` (keyed resume classification/validation, key-table restore on readiness, sticky `refused`).
 - A4, A5, A6: resolved in `7abcd52` (deferred wipe on syscall exit, atomic slot claim, readiness refusal without verified hook/table).
 - A7: resolved in `0e4ebe2` (CNT entry-keys verifier read and checked before derivation).
-- A10: resolved in the commit following this entry (transient keyed slots reclaimed on readiness disable).
+- A10: resolved in `e94468d` (transient keyed slots reclaimed on readiness disable).
+- A11: resolved in the commit following this entry (keyed retained mounts without a verified A53 hook latch a critical reboot state instead of falling back silently).
+- A8, A12: accepted limitations of this phase; documented in `docs/FPKG-KEYED-MOUNT.md`.

@@ -841,6 +841,14 @@ static int system_snapshot_allows_fpkg(struct power_monitor_state *monitor)
     return 1;
 }
 
+static int keyed_fpkg_mounts_active(void)
+{
+    uint64_t active = 0;
+    if(query_fpkg_mounts(&active))
+        return -1;
+    return (active & KSTUFF_FPKG_ACTIVE_KEYED) != 0;
+}
+
 /* Zero means ready was published.  A positive result means installation
  * completed but the system left WORKING before readiness could be enabled;
  * the monitor should wait for the next stable WORKING state. */
@@ -870,6 +878,20 @@ static int restore_fpkg_ready(struct power_monitor_state *monitor,
             klog_printf("kstuff-ng: fpkg: Installing FPKG patch. Please wait...\n");
         notify("Installing FPKG patch. Please wait...");
         result = run_install_locked();
+    }
+    if(!g_key_hook_verified)
+    {
+        int keyed = keyed_fpkg_mounts_active();
+        if(keyed != 0)
+        {
+            klog_printf("kstuff-ng: fpkg-resume: [!] keyed FPKG is mounted but the A53 key hook is not verified%s; reboot required\n",
+                        keyed < 0 ? " (mount query failed)" : "");
+            if(!fpkg_has_critical_notification())
+                fpkg_notify_critical("[!] CRITICAL: keyed FPKG mounted but A53 key hook is unavailable; reboot is required");
+            g_fpkg_reboot_required = 1;
+            g_patch_installed = 0;
+            result = FPKG_PATCH_REBOOT_REQUIRED;
+        }
     }
     if(g_patch_installed && !system_snapshot_allows_fpkg(monitor))
     {
