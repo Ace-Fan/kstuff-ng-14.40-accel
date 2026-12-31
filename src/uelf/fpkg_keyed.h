@@ -59,3 +59,6 @@ void fpkg_keyed_reset_transient(void);
 
 /* fpkg.c: ensure the keyed index range is out of the native bitmap. */
 int fpkg_p2_keyed_indices_ready(void);
+
+/* Rewrite every in-use slot entry (used after rest mode/readiness cycles). */
+int fpkg_keyed_restore_table(void);

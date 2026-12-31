@@ -304,3 +304,36 @@ void fpkg_keyed_reset_transient(void)
             wipe_slot(slot);
     }
 }
+
+int fpkg_keyed_restore_table(void)
+{
+    uint8_t* range = NULL;
+    uint64_t failure = map_table(&range);
+    if(failure)
+    {
+        refuse(failure);
+        return EIO;
+    }
+    if(!is_zero(range, KEYTAB_GAP))
+    {
+        refuse(FPKG_KEYTAB_FAIL_FOREIGN);
+        return EIO;
+    }
+    for(size_t i = 0; i < FPKG_KEYTAB_ENTRIES; i++)
+    {
+        struct kstuff_fpkg_keyed_slot* slot = &shared_area.fpkg_keyed.slots[i];
+        uint8_t* cell = table_entry(range, i);
+        uint64_t state = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
+        if(state == FPKG_KEYED_FREE)
+        {
+            if(!is_zero(cell, FPKG_KEYTAB_ENTRY_SIZE))
+            {
+                refuse(FPKG_KEYTAB_FAIL_FOREIGN);
+                return EIO;
+            }
+            continue;
+        }
+        write_entry(cell, slot->entry);
+    }
+    return 0;
+}

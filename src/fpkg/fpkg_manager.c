@@ -249,8 +249,8 @@ static int plaintext_resume_context(const struct fpkg_firmware_profile *profile,
        profile->pfs_cmac_offset != profile->pfs_xts_offset + sizeof(handles[0]) ||
        read_early_kernel(pfs + profile->pfs_xts_offset, handles, sizeof(handles)))
         return -1;
-    int synthetic_xts = handles[0] == UINT32_MAX - 2U;
-    int synthetic_cmac = handles[1] == UINT32_MAX - 3U;
+    int synthetic_xts = kstuff_fpkg_xts_handle_is_synthetic(handles[0]);
+    int synthetic_cmac = handles[1] == KSTUFF_FPKG_CMAC_HANDLE;
     if(synthetic_xts || synthetic_cmac)
         return synthetic_xts == synthetic_cmac ? 1 : -1;
 #if KSTUFF_KELF_NO_TF

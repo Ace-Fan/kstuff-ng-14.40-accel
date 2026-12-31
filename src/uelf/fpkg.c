@@ -845,17 +845,25 @@ int control_fpkg_plaintext_request(uint64_t magic, uint64_t mode,
         {
             __atomic_store_n(&shared_area.fpkg_keyed.ready, 0,
                              __ATOMIC_RELEASE);
-            __atomic_store_n(&shared_area.fpkg_keyed.refused, 0,
-                             __ATOMIC_RELEASE);
             __atomic_store_n(&shared_area.fpkg_a53_patch_ready, 0,
                              __ATOMIC_RELEASE);
             return 0;
         }
         if(arg2 & KSTUFF_FPKG_READY_RESET_TRANSIENT)
             reset_fpkg_transient_state();
-        __atomic_store_n(&shared_area.fpkg_keyed.ready,
-                         (arg2 & KSTUFF_FPKG_READY_KEYED)
-                         && shared_area.fpkg_keyed.kdata ? 1 : 0,
+        int keyed_ready = (arg2 & KSTUFF_FPKG_READY_KEYED)
+                          && shared_area.fpkg_keyed.kdata ? 1 : 0;
+        if(keyed_ready && fpkg_keyed_count()
+        && fpkg_keyed_restore_table())
+        {
+            KLOGK(KLOGK_URGENT, "P2 keyed table restore failed; readiness refused");
+            __atomic_store_n(&shared_area.fpkg_keyed.ready, 0,
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&shared_area.fpkg_a53_patch_ready, 0,
+                             __ATOMIC_RELEASE);
+            return EIO;
+        }
+        __atomic_store_n(&shared_area.fpkg_keyed.ready, keyed_ready,
                          __ATOMIC_RELEASE);
         __atomic_store_n(&shared_area.fpkg_a53_patch_ready, 1,
                          __ATOMIC_RELEASE);
