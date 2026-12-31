@@ -4289,13 +4289,6 @@ static void fpkg_p2_diag_verify_image(const uint64_t* regs, uint64_t td)
 }
 #endif
 
-uint64_t fpkg_p2_kmbp_kern_type_va(void)
-{
-    /* DAT_ffffffff81b1be0c (read by FUN_80d2f990) relative to
-     * fpkg_pfs_get_xts_index (0xffffffff80dbec00 on 14.23). */
-    return (uint64_t)fpkg_pfs_get_xts_index + 0xd5d20cull;
-}
-
 int try_handle_fpkg_p2_return(uint64_t* regs)
 {
     if(!__atomic_load_n(&shared_area.gp_probe.p2_pending, __ATOMIC_ACQUIRE))

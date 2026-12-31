@@ -8,8 +8,6 @@
 #include "fpu.h"
 #include "klogk.h"
 #include "sha256.h"
-#include "fpkg.h"
-#include "shared_area.h"
 
 #include <isa-l_crypto/aes_cbc.h>
 #include <isa-l_crypto/aes_keyexp.h>
@@ -19,149 +17,6 @@ extern char sceSblServiceMailbox_lr_npdrm_cmd_6[];
 extern char sceSblServiceMailbox[];
 #if KSTUFF_KELF_NO_TF
 extern char syscall_after[];
-#endif
-
-#if KSTUFF_FPKG_P2 && KSTUFF_KELF_NO_TF
-extern char fpkg_pfs_get_xts_index[];
-
-struct kmbp_user_arg
-{
-    uint64_t unk0;
-    uint32_t slot;
-    uint32_t pad;
-    uint64_t keyptr;
-};
-
-enum {
-    KMBP_CLEAR_MAGIC = 0x434c5231,
-    KMBP_E0_CLEAR_MAGIC = 0x4530434c,
-    KMBP_E0_SET_MAGIC = 0x45305345,
-};
-
-static void kmbp_emulate_ok(uint64_t *regs)
-{
-    regs[RAX] = 0;
-    regs[RSP] += 8;
-    regs[RIP] = (uint64_t)syscall_after;
-}
-
-static void kmbp_hijack_call(uint64_t *regs, uint64_t fn,
-                             uint64_t a0, uint64_t a1, uint64_t a2)
-{
-    /* Return from the current sy_call frame straight into fn(); its ret pops the
-     * original syscall_after slot, so the kernel executes fn with normal stack,
-     * interrupts and scheduling context. */
-    regs[RDI] = a0;
-    regs[RSI] = a1;
-    regs[RDX] = a2;
-    regs[RAX] = 0;
-    regs[RIP] = fn;
-}
-
-static void kmbp_handle(uint64_t *regs, uint64_t com, uint64_t user_arg)
-{
-    struct kmbp_user_arg a;
-    if(copy_from_user_va(&a, user_arg, sizeof(a)))
-        return;
-    const uint64_t base = (uint64_t)fpkg_pfs_get_xts_index;
-    const uint64_t clear_fn = base - 0x7df790ull; /* FUN_805df470 -> FUN_807f0b40 (cmd 0x102) */
-    const uint64_t set_fn = base - 0x7df7a0ull;   /* FUN_805df460 -> FUN_807f0a80 (cmd 0x101) */
-    const uint64_t table = base + 0x21250a0ull;   /* host key table, slot stride 0x40 */
-    const uint32_t slot = a.slot;
-    if(a.unk0 == KMBP_CLEAR_MAGIC)
-    {
-        if(slot > 0xff)
-            return;
-        kmbp_hijack_call(regs, clear_fn, 1, slot, 0);
-        return;
-    }
-    if(com == 0xc0186b07ull)
-    {
-        if(slot > 0xff)
-            return;
-        uint8_t key[32];
-        if(copy_from_user_va(key, a.keyptr, 32)
-        || copy_to_kernel(table + (uint64_t)slot * 0x40, key, 32))
-            return;
-        kmbp_emulate_ok(regs);
-        return;
-    }
-    uint64_t shared_kva = __atomic_load_n(&shared_area.gp_probe.outer_test,
-                                          __ATOMIC_ACQUIRE);
-    if(!shared_kva)
-        return;
-    const uint64_t scratch_kva = shared_kva
-        + __builtin_offsetof(struct shared_area_layout, gp_probe.outer_slots);
-    uint8_t *scratch = (uint8_t *)&shared_area.gp_probe.outer_slots[0];
-    uint8_t key[32], blob[0x70];
-    if(a.unk0 == KMBP_E0_CLEAR_MAGIC)
-    {
-        if(slot > 0x7f)
-            return;
-        kmbp_hijack_call(regs, clear_fn, 0, slot, 0);
-        return;
-    }
-    if(a.unk0 == KMBP_E0_SET_MAGIC)
-    {
-        static const uint8_t e0_tail[16] = {
-            0x69, 0x91, 0xe2, 0x94, 0xcc, 0xce, 0xb0, 0xf0,
-            0x22, 0x6c, 0xed, 0x2c, 0x6f, 0x95, 0x86, 0x94
-        };
-        if(slot > 0x7f)
-            return;
-        uint64_t dat = 0, sblh = 0;
-        (void)kpeek64_checked(base + 0x297b3f8ull, &dat);
-        (void)kpeek64_checked(base + 0xf13cc8ull, &sblh);
-        KLOGK(KLOGK_URGENT, "kmbp e0test DAT=%lx sblh=%lx",
-              (unsigned long)dat, (unsigned long)sblh);
-        memset(blob, 0, sizeof(blob));
-        *(uint32_t *)(blob + 0) = 0x00c70100u;
-        *(uint32_t *)(blob + 4) = 1;
-        *(uint32_t *)(blob + 8) = 7;
-        *(uint32_t *)(blob + 0x0c) = 0x10020100u;
-        memcpy(blob + 0x10, e0_tail, sizeof(e0_tail));
-        memcpy(scratch, blob, sizeof(blob));
-        kmbp_hijack_call(regs, set_fn, 0, slot, scratch_kva);
-        return;
-    }
-    if(copy_from_user_va(key, a.keyptr, 32))
-        return;
-    if(com == 0xc0186b0aull)
-    {
-        if(slot > 0xff
-        || copy_to_kernel(table + (uint64_t)slot * 0x40, key, 32))
-            return;
-        memset(blob, 0, sizeof(blob));
-        blob[0] = 1; blob[2] = 0xe0; blob[3] = 0x03;
-        *(uint32_t *)(blob + 4) = 1;
-        *(uint32_t *)(blob + 8) = 0x20;
-        for(int i = 0; i < 32; i++)
-            blob[0x0c + i] = key[31 - i];
-        memcpy(scratch, blob, sizeof(blob));
-        kmbp_hijack_call(regs, set_fn, 1, slot, scratch_kva);
-        return;
-    }
-    if(com == 0xc0186b0bull)
-    {
-        if(slot < 1 || slot > 0xff)
-            return;
-        uint8_t prev[32];
-        if(copy_from_kernel(prev, table + (uint64_t)(slot - 1) * 0x40, 32)
-        || copy_to_kernel(table + (uint64_t)slot * 0x40, key, 32))
-            return;
-        memset(blob, 0, sizeof(blob));
-        blob[0] = 1; blob[2] = 0xdf; blob[3] = 0x03;
-        *(uint32_t *)(blob + 4) = 1;
-        *(uint32_t *)(blob + 8) = 0x20;
-        for(int i = 0; i < 32; i++)
-            blob[0x0c + i] = prev[31 - i];
-        for(int i = 0; i < 32; i++)
-            blob[0x2c + i] = key[31 - i];
-        memcpy(scratch, blob, sizeof(blob));
-        kmbp_hijack_call(regs, set_fn, 1, slot - 1, scratch_kva);
-        return;
-    }
-}
 #endif
 
 /* ShellCore's license gate rejects endTimestamp != INT64_MAX on the no-TF ioctl path. */
@@ -548,14 +403,6 @@ void handle_ioctl_syscall(uint64_t *regs)
     else
     {
         uint64_t com = (uint64_t)uap.com;
-#if KSTUFF_FPKG_P2 && KSTUFF_KELF_NO_TF
-        if(com == 0xc0186b0aull || com == 0xc0186b0bull || com == 0xc0186b07ull)
-        {
-            observe_syscall_armed(KSTUFF_SYSCALL_IOCTL);
-            kmbp_handle(regs, com, (uint64_t)(uintptr_t)uap.data);
-            return;
-        }
-#endif
         if(((com >> 8) & 0xff) != 'N')
         {
             METRIC_INC(ioctl_prefilter_skipped);
