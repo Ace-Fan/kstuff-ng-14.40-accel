@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.1.7-a78bfa?style=for-the-badge&labelColor=171b2b" alt="ElKerninoStuff 0.1.7">
+  <img src="https://img.shields.io/badge/version-0.2.0-a78bfa?style=for-the-badge&labelColor=171b2b" alt="ElKerninoStuff 0.2.0">
   <a href="#compatibility"><img src="https://img.shields.io/badge/PS5-14.23_no--TF-67e8f9?style=for-the-badge&labelColor=171b2b" alt="PS5 firmware 14.23 no-TF - see compatibility"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-c4b5fd?style=for-the-badge&labelColor=171b2b" alt="GPL-3.0 license"></a>
 </p>
@@ -23,7 +23,7 @@
 
 ---
 
-**ElKerninoStuff 0.1.7** is a community continuation and rebrand of **[kstuff-ng](https://github.com/EchoStretch/kstuff-ng)**, built on **[sleirsgoevy's original kstuff](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb)** in the `bd-jb` branch of `ps4jb-payloads`. The project keeps the FPKG/FSELF kernel and shell patch architecture of its historical kstuff-ng creators and maintainers while continuing development in this branch.
+**ElKerninoStuff 0.2.0** is a community continuation and rebrand of **[kstuff-ng](https://github.com/EchoStretch/kstuff-ng)**, built on **[sleirsgoevy's original kstuff](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb)** in the `bd-jb` branch of `ps4jb-payloads`. The project keeps the FPKG/FSELF kernel and shell patch architecture of its historical kstuff-ng creators and maintainers while continuing development in this branch.
 
 ## What it does
 
@@ -82,7 +82,7 @@ Compare the calculated hash with the first field in the accompanying `kstuff.elf
 
 ## Compatibility
 
-**ElKerninoStuff 0.1.7** is the 14.23 no-TF continuation of kstuff-ng. On retail PS5 14.23 it deploys the alias-L2/DMA A53 bootstrap, the no-TF FPKG P2 hooks, and the no-TF FSELF P3 hooks. FPKG installation and a Minecraft `PPSA17221` 01.059.000 launch have been verified on retail hardware; other titles and older firmware paths inherit their upstream kstuff-ng status.
+**ElKerninoStuff 0.2.0** is the 14.23 no-TF continuation of kstuff-ng. On retail PS5 14.23 it deploys the alias-L2/DMA A53 bootstrap, the no-TF FPKG P2 hooks, and the no-TF FSELF P3 hooks. FPKG installation and a Minecraft `PPSA17221` 01.059.000 launch have been verified on retail hardware; other titles and older firmware paths inherit their upstream kstuff-ng status.
 
 The 14.xx alias-L2 bootstrap uses an event-driven race spin instead of fixed 8 s spins, a merged A53 pre-read for the L1/L2/dispatch window, a combined exec/dispatch readback and no redundant cache-eviction read. The author measured FPKG patch installation dropping from about 51 s to about 20 s on a retail PS5.
 
@@ -92,6 +92,7 @@ The 14.xx alias-L2 bootstrap uses an event-driven race spin instead of fixed 8 s
 | **14.xx FPKG** | Supported A53 profiles: **14.00, 14.10, 14.20, 14.22, 14.23, 14.40 and 14.42**, all installed through the alias-L2/DMA bootstrap. The legacy WRITE_MEMORY and MP4 far-write bootstrap paths are no longer present. |
 | **A53 layouts** | 14.00/14.10 verified against `a53_1400.elf` (shared layout); 14.20/14.22/14.23/14.40/14.42 use the 14.23 handler/dispatch placement and re-verify the live dispatch words at install time. |
 | **Console types** | Retail profile paths for the listed 14.xx firmware. |
+| **Encrypted FPKG key hook** | Enabled for all listed retail 14.00-14.42 profiles using the shared 14.xx a53io layout; the install preflight verifies the live A53 guard words before writing and the runtime table check validates the live kernel globals before any keyed mount. |
 
 The old pre-14.00 FPKG/A53 profiles and the `FPKG_FW_14_PLUS` build switch were removed with the legacy bootstrap backends. See the [firmware policy](include/fpkg-firmware-policy.h) and [firmware profiles](include/fpkg-firmware-profile.h).
 
@@ -179,7 +180,7 @@ The output is **`kstuff.elf`** in the repository root. To reproduce a specific p
 | `KSTUFF_KELF_NO_TF` | `1` | 14.xx no-TF trap path. |
 | `KSTUFF_FPKG_P2` | `1` | No-TF FPKG hooks (needs `KSTUFF_KELF_NO_TF=1`). |
 | `KSTUFF_FSELF_P3` | `1` | No-TF FSELF hooks (needs `KSTUFF_KELF_NO_TF=1`). |
-| `KSTUFF_P3_FILE_LOG` | `0` | Set to `1` to mirror 14.xx P3 diagnostic lines to `/data/kstuff_p3.log`. |
+| `KSTUFF_P3_FILE_LOG` | `1` | `/data/kstuff_p3.log` mode: `0` = off, `1` = minimal release log (boot/install/resume, errors, urgent UELF lines, 60 s summary, 5 s throttled `fsync`, 2 MB startup rotation), `2` = full verbose trace. |
 | `KSTUFF_FSELF_P3_NOXO` | `1` | Keeps fake-signed modules off the execute-only path. |
 | `FPKG_A53_LD` | SDK `clang -fuse-ld=lld -Wl,--image-base=0` | Linker for the A53 FPKG worker. |
 | `FPKG_RESUME_TIMEOUT_US` | `60000000` | Sets the compiled FPKG resume timeout in microseconds. |
@@ -213,7 +214,7 @@ For [bug reports](https://github.com/Fenix46/kstuff-ng-14.xx/issues), include th
 
 ## Credits
 
-**ElKerninoStuff 0.1.7** is a community continuation and rebrand of **kstuff-ng**, itself built on sleirsgoevy's original kstuff.
+**ElKerninoStuff 0.2.0** is a community continuation and rebrand of **kstuff-ng**, itself built on sleirsgoevy's original kstuff.
 
 **Historical kstuff-ng creators and maintainers** — the people who built and maintained the project ElKerninoStuff is based on:
 
@@ -228,7 +229,7 @@ For [bug reports](https://github.com/Fenix46/kstuff-ng-14.xx/issues), include th
 
 Additional thanks to **[zecoxao](https://github.com/zecoxao)**, **[flatz](https://github.com/flatz)**, **[idlesauce](https://github.com/idlesauce)**, **[buzzer-re](https://github.com/buzzer-re)**, **[Al-Azif](https://github.com/Al-Azif)**, and everyone who contributed code, testing, and fixes to the historical project.
 
-**ElKerninoStuff 0.1.7 maintainers:** **[Fenix46](https://github.com/Fenix46)** and **BreadJS**.
+**ElKerninoStuff 0.2.0 maintainers:** **[Fenix46](https://github.com/Fenix46)**, **BreadJS** and **[Miinn](https://github.com/Miinn)**.
 
 Related work: [kstuff-lite](https://github.com/EchoStretch/kstuff-lite). Crypto dependencies: [BearSSL](https://www.bearssl.org/) and [Intel ISA-L Crypto](https://github.com/intel/isa-l_crypto).
 

@@ -2,22 +2,23 @@
 
 Faster FPKG install on PS5 firmware **14.40** — an accel layer on top of
 **[Fenix46/kstuff-ng-14.xx](https://github.com/Fenix46/kstuff-ng-14.xx) (ElKerninoStuff) `main`**
-(`6d3ac50`, post-`v0.1.7`), keeping the upstream FPKG/FSELF/rest-mode functionality intact.
+(`2d231ff`, `v0.2.0`), keeping the upstream FPKG/FSELF/rest-mode functionality intact.
 
 This branch was previously based on ElKerninoStuff `v0.1.5` + stack of wake/prewarm fixes
-(`v0.1.5-accel` … `v0.1.9-accel`), then re-synced onto Fenix46 `v0.1.7` (`f95aaa9`), and is now
-synced to Fenix46 `main` `6d3ac50` (2026-12-30: single-pass ShellCore scan, RIF/alias-1423 polish,
-race copy escalation `0x20000 → 0x60000 → 0x171140`, MP4 fast-notify and 14.40 wake 15 s hold
-removed — with the 14.42 kevent + 100 ms idle-wait compatibility restored). The upstream `README.md`
-of `v0.1.7` is kept in [`README.upstream.md`](README.upstream.md).
+(`v0.1.5-accel` … `v0.1.9-accel`), re-synced onto Fenix46 `v0.1.7` (`f95aaa9`) / `6d3ac50`, and is
+now synced to Fenix46 `main` `2d231ff` (2027-01-01, ElKerninoStuff 0.2.0: native keyed encrypted
+FPKG mounts through the A53 key hook for all 14.00–14.42 profiles, DLC diagnostics, minimal release
+P3 log with throttled fsync/rotation, 14.00–14.40 wake optimizations (10 ms idle, `0x10000` first
+race, split pre-read, 0.5/1.2 s APPSWAP, kevent kept), 14.42 RIF/scanner fixes and P2 cleanup race
+fixes). The upstream `README.md` of `v0.2.0` is kept in [`README.upstream.md`](README.upstream.md).
 
 ## Repository branches
 
 | Branch | Upstream synced to | Notes |
 |---|---|---|
-| **`main`** (this branch) | Fenix46/kstuff-ng-14.xx `main` (`6d3ac50`) | ElKerninoStuff + accel layer below |
-| `v106-accel` | EchoStretch/kstuff-ng `main` (`8f87ebe`) | v1.06 accel (race copy size, turbo, P3 DIAG) |
-| `p2k-accel` | Pharaoh2k/kstuff-ng-p2k `main` (`747e7c4`, v1.06.3) | p2k accel, encrypted FPKG/license hooks |
+| **`main`** (this branch) | Fenix46/kstuff-ng-14.xx `main` (`2d231ff`, v0.2.0) | ElKerninoStuff + accel layer below |
+| `v106-accel` | EchoStretch/kstuff-ng `main` (`ec89c95`) | v1.06 accel (turbo, P3 DIAG) |
+| `p2k-accel` | Pharaoh2k/kstuff-ng-p2k `main` (`0354d5f`, v1.06.4) | p2k accel, encrypted FPKG/keyed/DLC license repair |
 
 ## What upstream v0.1.7 already covers (no longer carried as fork patches)
 
@@ -94,11 +95,33 @@ for this sync are in `dist/`:
 
 | Variant | File | SHA-256 |
 |---|---|---|
-| Stable (`KSTUFF_SKIP_RACE_VERIFY=0`) | `dist/kstuff-ng-14.40-0.1.7-accel-stable.elf` | see `dist/SHA256SUMS` |
-| Turbo (`KSTUFF_SKIP_RACE_VERIFY=1`) | `dist/kstuff-ng-14.40-0.1.7-accel-turbo.elf` | see `dist/SHA256SUMS` |
+| Stable (`KSTUFF_SKIP_RACE_VERIFY=0`) | `dist/kstuff-ng-14.40-0.2.0-accel-stable.elf` | see `dist/SHA256SUMS` |
+| Turbo (`KSTUFF_SKIP_RACE_VERIFY=1`) | `dist/kstuff-ng-14.40-0.2.0-accel-turbo.elf` | see `dist/SHA256SUMS` |
 
 ## Status
 
+- **2027-01-01 upstream sync (`sync3`)**: all three branches merged their upstream heads and
+  rebuilt (stable/turbo, no `__memcpy_chk`):
+  - `main` ← Fenix46 `2d231ff` (ElKerninoStuff 0.2.0): native keyed encrypted FPKG mounts via the
+    A53 key hook for all 14.00–14.42 profiles (CNT passcode verifier, keyed resume/key-table
+    restore, rest-mode blocked while keyed mounts exist), DLC diagnostics (multi-fw ShellCore
+    layout, per-hook probe), minimal release P3 log with throttled fsync/rotation, 14.00–14.40
+    wake optimization (10 ms idle, `0x10000` first race, split pre-read, 0.5/1.2 s APPSWAP, kevent
+    kept), 14.42 RIF/scanner fixes, 14.00 RifMgr ioctl signature fix, P2 cleanup rearm race fixes.
+  - `v106-accel` ← EchoStretch `ec89c95`: alias-1423 race copy escalation
+    (`0x20000 → 0x60000 → 0x171140`), devkit dispatch read bypass with synthesized hook restore,
+    unhandled kernel #GP forwarding to stock int13_handler, multi-slot P2 cleanup tracking,
+    cross-CPU `uelf_rdtsc` underflow guard, opt-in `KSTUFF_DIAG_STDOUT`/`KELF_LD` build fixes.
+    Still no encrypted FPKG / DLC license restore (reverted upstream in `c44d7a0`).
+  - `p2k-accel` ← Pharaoh2k `0354d5f` (v1.06.4): DLC license restore + encrypted FPKG re-landed
+    (`bb13a22`), validated MSGBUF polled completion re-enabled when the coredump layout matches,
+    app.db patch overlapped with async A53 install, monotonic-ns idle settle, full shutdown /
+    ShellUI quiesce / power-gate hardening, alias-1423 failure-stage+DMA+MP4 diagnostics,
+    race reply fallback / `security_flags` restore / app.db auth isolation fixes.
+  - Conflict resolution kept upstream as the base and re-applied the accel layer (turbo skip,
+    P3 `DIAG` lines, prewarm/prefetch + prefetch reuse adapted to the split pre-read, race copy
+    override). Built from these trees; **not yet run on retail hardware** (last hardware data is
+    `sync2` below).
 - **2026-12-30 upstream sync (`sync2`)**: all three branches merged their upstream heads and
   rebuilt (stable/turbo, no `__memcpy_chk`):
   - `main` ← Fenix46 `6d3ac50`: single-pass ShellCore scan with PML1 cache, monotonic alias
