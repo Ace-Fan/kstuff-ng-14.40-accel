@@ -294,13 +294,15 @@ static int alias_1423_install_aliases(void) {
                    "alias-1423 merged PTE fields");
 
 #if KSTUFF_SKIP_RACE_VERIFY
-    if (a53_transport_alias_race_1423(ALIAS_1423_T_EXEC,
-                                      (uint32_t)ALIAS_1423_EXEC_DESC) != 0) {
+    if (a53_transport_alias_race_1423_ex(ALIAS_1423_T_EXEC,
+                                         (uint32_t)ALIAS_1423_EXEC_DESC,
+                                         alias_1423_race_copy_size(1)) != 0) {
         klog_printf("kstuff-ng: fpkg: [!] alias-1423 exec alias race failed\n");
         return -1;
     }
-    if (a53_transport_alias_race_1423(ALIAS_1423_T_L2_DISP,
-                                      (uint32_t)ALIAS_1423_L2_DISP_DESC) != 0) {
+    if (a53_transport_alias_race_1423_ex(ALIAS_1423_T_L2_DISP,
+                                         (uint32_t)ALIAS_1423_L2_DISP_DESC,
+                                         alias_1423_race_copy_size(1)) != 0) {
         klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch alias race failed\n");
         return -1;
     }
@@ -361,8 +363,9 @@ static int alias_1423_install_aliases(void) {
 
 static int alias_1423_install_gate(void) {
 #if KSTUFF_SKIP_RACE_VERIFY
-    if (a53_transport_alias_race_1423(ALIAS_1423_T_GATE,
-                                      (uint32_t)ALIAS_1423_EXEC_VA) != 0) {
+    if (a53_transport_alias_race_1423_ex(ALIAS_1423_T_GATE,
+                                         (uint32_t)ALIAS_1423_EXEC_VA,
+                                         alias_1423_race_copy_size(1)) != 0) {
         klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch gate race failed\n");
         return -1;
     }
