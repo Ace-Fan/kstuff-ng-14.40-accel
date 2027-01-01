@@ -261,6 +261,20 @@ static int alias_1423_upload_worker(
     return 0;
 }
 
+/* Start fast on attempt 1 (0x20000 = ~230 ms) and escalate through 0x60000 up
+ * to KSTUFF_ALIAS_RACE_COPY_SIZE (default 0x171140) on retry under load. */
+static uint64_t alias_1423_race_copy_size(unsigned attempt) {
+    static const uint64_t sizes[3] = {
+        0x20000ULL,
+        0x60000ULL,
+        KSTUFF_ALIAS_RACE_COPY_SIZE,
+    };
+    const uint64_t size = attempt <= 1U ? sizes[0]
+                        : attempt == 2U ? sizes[1] : sizes[2];
+    return size > KSTUFF_ALIAS_RACE_COPY_SIZE
+         ? KSTUFF_ALIAS_RACE_COPY_SIZE : size;
+}
+
 /* Race L2[0x1C9] (exec alias) and L2[0x1CC] (cacheable dispatch alias),
  * then verify both descriptors from one 4 KiB read before racing the gate. */
 static int alias_1423_install_aliases(void) {
@@ -298,15 +312,18 @@ static int alias_1423_install_aliases(void) {
     int exec_ok = 0, disp_ok = 0;
     for (unsigned attempt = 1;
          attempt <= 3 && !(exec_ok && disp_ok); attempt++) {
+        const uint64_t copy_len = alias_1423_race_copy_size(attempt);
         if (!exec_ok &&
-            a53_transport_alias_race_1423(ALIAS_1423_T_EXEC,
-                                          (uint32_t)ALIAS_1423_EXEC_DESC) != 0) {
+            a53_transport_alias_race_1423_ex(ALIAS_1423_T_EXEC,
+                                             (uint32_t)ALIAS_1423_EXEC_DESC,
+                                             copy_len) != 0) {
             klog_printf("kstuff-ng: fpkg: [!] alias-1423 exec alias race failed\n");
             return -1;
         }
         if (!disp_ok &&
-            a53_transport_alias_race_1423(ALIAS_1423_T_L2_DISP,
-                                          (uint32_t)ALIAS_1423_L2_DISP_DESC) != 0) {
+            a53_transport_alias_race_1423_ex(ALIAS_1423_T_L2_DISP,
+                                             (uint32_t)ALIAS_1423_L2_DISP_DESC,
+                                             copy_len) != 0) {
             klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch alias race failed\n");
             return -1;
         }
@@ -354,8 +371,9 @@ static int alias_1423_install_gate(void) {
 #else
     uint32_t gate[6] = {0};
     for (unsigned attempt = 1; attempt <= 3; attempt++) {
-        if (a53_transport_alias_race_1423(ALIAS_1423_T_GATE,
-                                          (uint32_t)ALIAS_1423_EXEC_VA) != 0) {
+        if (a53_transport_alias_race_1423_ex(
+                ALIAS_1423_T_GATE, (uint32_t)ALIAS_1423_EXEC_VA,
+                alias_1423_race_copy_size(attempt)) != 0) {
             klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch gate race failed\n");
             return -1;
         }
@@ -468,6 +486,22 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
     return FPKG_PATCH_SUCCESS;
 }
 
+static void synthesize_devkit_dispatch_window(
+    const struct fpkg_msgbuf_address_profile *profile, uint8_t *window) {
+    const uint64_t hook[3] = {
+        0x01050030ULL, 0x28ULL, profile->handler_va,
+    };
+    memset(window, 0, MSGBUF_NEW_TABLE_SNAPSHOT_SIZE);
+    /* Devkit 13.60 rejects GET_MSGBUF reads of loader_el3_data, so the
+     * dispatch read, and with it the live-table checks in
+     * read_dispatch_window(), is skipped. Only two 24-byte copies are
+     * consumed on this path: the worker restores the hook entry from
+     * snapshot offset zero, and hook_source is taken from snapshot offset
+     * MSGBUF_NEW_TABLE_SNAPSHOT_PREFIX. Everything else stays zero. */
+    memcpy(window, hook, sizeof(hook));
+    memcpy(window + MSGBUF_NEW_TABLE_SNAPSHOT_PREFIX, hook, sizeof(hook));
+}
+
 static int msgbuf_install(void *context,
                            const struct fpkg_bootstrap_record *records,
                            uint32_t count) {
@@ -486,6 +520,9 @@ static int msgbuf_install(void *context,
         return alias_install_1423(profile, records, count);
     const size_t blob_size = (uintptr_t)fpkg_msgbuf_blob_common_end -
                             (uintptr_t)fpkg_msgbuf_blob_common_start;
+    const int devkit_readless =
+        profile->target == FPKG_TARGET_DEVKIT &&
+        profile->firmware == 0x13600000U;
     const uint64_t worker_pa = profile->worker_va + 0x87f00000ULL;
     const uint64_t dispatch_pa = profile->dispatch_entry_va + 0x87f00018ULL;
     const uint64_t publish_pa = dispatch_pa - 0x10U;
@@ -520,10 +557,18 @@ static int msgbuf_install(void *context,
     }
     load_stamp("a53 log ring quiet");
     deci_payload = malloc(request_bytes);
-    if (!deci_payload ||
-        read_dispatch_window(profile, publish_pa,
-            deci_payload + sizeof(struct fpkg_bootstrap_deci_plan)) != 0)
+    if (!deci_payload)
         goto out;
+    if (devkit_readless) {
+        klog_printf("kstuff-ng: fpkg: devkit 13.60: bypassing blocked GET_MSGBUF "
+                    "dispatch read, restoring only the 0x%x-byte hook entry\n",
+                    (unsigned)MSGBUF_NEW_TABLE_PUBLISH_SIZE);
+        synthesize_devkit_dispatch_window(
+            profile, deci_payload + sizeof(struct fpkg_bootstrap_deci_plan));
+    } else if (read_dispatch_window(profile, publish_pa,
+               deci_payload + sizeof(struct fpkg_bootstrap_deci_plan)) != 0) {
+        goto out;
+    }
     blob = malloc(upload_size);
     if (!blob)
         goto out;
@@ -535,14 +580,17 @@ static int msgbuf_install(void *context,
     const struct fpkg_bootstrap_worker_config worker_config = {
         .request_bytes = request_bytes,
         .response_va = profile->response_va,
-        .restore_words = MSGBUF_NEW_TABLE_SNAPSHOT_SIZE / 8,
+        .restore_words = devkit_readless ?
+            MSGBUF_NEW_TABLE_PUBLISH_SIZE / 8U :
+            MSGBUF_NEW_TABLE_SNAPSHOT_SIZE / 8U,
         .restore_va = publish_pa - 0x87f00000ULL -
-                      MSGBUF_NEW_TABLE_SNAPSHOT_PREFIX,
+                      (devkit_readless ? 0U :
+                       MSGBUF_NEW_TABLE_SNAPSHOT_PREFIX),
     };
     memcpy(blob + FPKG_BOOTSTRAP_WORKER_CONFIG_OFF,
            &worker_config, sizeof(worker_config));
 
-    /* Preserve the original table in the DECI plan; publish only a
+    /* Preserve the original hook entry in the DECI plan; publish only a
      * stack copy of the three changed dispatch fields. */
     uint8_t hook_source[MSGBUF_NEW_TABLE_PUBLISH_SIZE];
     memcpy(hook_source, deci_payload + sizeof(struct fpkg_bootstrap_deci_plan) +
