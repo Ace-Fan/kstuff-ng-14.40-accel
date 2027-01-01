@@ -80,7 +80,7 @@ class LogDiagnosticsTests(unittest.TestCase):
         sample = [
             "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff3333",
             "1.1 kstuff-ng: DIAG fwver=0x1423; entering CFI/int3-hook setup",
-            "2.0 kstuff-k: #10 P3 verify xo id=2 n=65535 v=0x101",
+            "2.0 kstuff-k: #10 P3 verify xo id=2 n=65535 v=0x10000101",
             "3.0 sceRifManagerStoreRif() ret = 80870003",
             "4.0 sceRifManagerEntitlementStat() ret = 80e90004",
             "5.0 [0]verify_ppr_sblock_100() line=1154 verify error=0x800f0a02->EICV!",
@@ -211,6 +211,145 @@ class LogDiagnosticsTests(unittest.TestCase):
         report = analyze_kstuff_log.analyze_session(1, sample)
         codes = {f["code"] for f in report.findings}
         self.assertNotIn("ppfscleanup_deadlock", codes)
+
+    def test_pr72_p2_and_s3_orig_diagnostics(self) -> None:
+        sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff8888",
+            "1.1 kstuff-ng: DIAG fwver=0x1442; entering CFI/int3-hook setup",
+            "1.2 kstuff-ng: DIAG S3 patch 0 off=0xd55093 sz=3 orig=909090",
+            "1.3 kstuff-ng: DIAG S3 patch 1 off=0xd55072 sz=7 orig=err",
+            "1.4 kstuff-ng: DIAG P2 cfg mount_arm=0",
+            "2.0 kstuff-k: #1 P2 cleanup contested word=0xdeb1c0ffee000102 pa=0x1234000",
+            "2.1 kstuff-k: #2 P2 cleanup foreign td=ffff1111 owner=ffff2222 slot=1 ctx=ffff3333",
+            "2.2 kstuff-k: #3 P2 idx parked-reattach waiters=0x4",
+            "2.3 kstuff-ng: DIAG P2 idx reserved=0x7 gp_hits=3 emulated=2 rereserved=0 last_fail=0x0 parked_reattach=1",
+            "2.4 kstuff-ng: DIAG P2 life arm=5 disarm=5 exit=5 sbl_armed=0 kms_armed=0 temp_arms=3",
+            "2.5 kstuff-ng: DIAG P2 cleanup planted=1 emulated=1 last_fail=0x0 armed=0 contested=1 foreign=1 rearm_race=2 arm_err=1",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, sample)
+        self.assertEqual(report.p2_mount_arm, 0)
+        self.assertEqual(report.s3_orig_captured, 1)
+        self.assertEqual(report.p2_temp_unmount_arms, 3)
+        self.assertEqual(report.p2_kms_parked_reattach, 1)
+        codes = {f["code"] for f in report.findings}
+        self.assertTrue(
+            {
+                "p2_cleanup_contested",
+                "p2_cleanup_foreign",
+                "p2_cleanup_rearm_race",
+                "p2_cleanup_arm_error",
+                "p2_kms_parked_reattach",
+            }.issubset(codes)
+        )
+        rendered = analyze_kstuff_log.format_text(Path("1442.log"), [report])
+        self.assertIn("mount_arm=0", rendered)
+        self.assertIn("s3_orig=1", rendered)
+        self.assertIn("temp_arms=3", rendered)
+
+    def test_xo_non_eligible_not_flagged_and_rif_ioctl_skipped_detected(self) -> None:
+        sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff9999",
+            "1.1 kstuff-ng: DIAG fwver=0x1442; entering CFI/int3-hook setup",
+            "1.2 kstuff-ng: DIAG RIF ioctl result bypass skipped: default=0 alt=2",
+            "2.0 kstuff-k: #10 P3 verify xo id=2 n=65535 v=0x101",
+            "2.1 kstuff-k: #11 P3 verify xo id=2 n=11 v=0x10000101",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, sample)
+        codes = {f["code"] for f in report.findings}
+        self.assertNotIn("p3_xo_unlisted", codes)
+        self.assertIn("rif_ioctl_bypass_skipped", codes)
+        self.assertEqual(report.p3_verify_xo_unlisted, 0)
+        self.assertEqual(report.p3_verify_xo_values, [])
+
+    def test_native_sbl_handle_collision_and_urgent_klogk_marker(self) -> None:
+        collision_sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff9999",
+            "1.1 kstuff-ng: DIAG fwver=0x1423; entering CFI/int3-hook setup",
+            "1.2 kstuff-ng: DIAG P3 relay start (deny=0 noxo=1 file=1 writer=0 klog=0)",
+            "2.0 kstuff-k: #10 t=91974 crypto rejected fake handle op=89132000 handle=1348d70e src=fffff6f543b30000 dst=2d00 len=5a0 pos=0 keys=0",
+            "2.1 kstuff-k: #11 t=91975 crypto rejected fake handle op=82108800 handle=13ff9b66 src=ffffff8094940000 dst=ffffff8094940000 len=8 pos=100 keys=3",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, collision_sample)
+        self.assertEqual(report.p3_config["file"], 1)
+        codes = {f["code"] for f in report.findings}
+        self.assertIn("crypto_native_handle_collision", codes)
+        self.assertNotIn("crypto_urgent_failure", codes)
+
+        urgent_sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffffaaaa",
+            "1.1 kstuff-ng: DIAG fwver=0x1423; entering CFI/int3-hook setup",
+            "2.0 kstuff-k: #12 t=91976 ! crypto xts failed op=82108000 handle=13000101 src=0 dst=0 len=8 pos=0 keys=3",
+            "2.1 kstuff-k: #13 t=91977 ! P3 block refused id=2 out=4000 staged=2000 dst=1000 src=2000",
+        ]
+        urgent_report = analyze_kstuff_log.analyze_session(1, urgent_sample)
+        urgent_codes = {f["code"] for f in urgent_report.findings}
+        self.assertTrue({"crypto_urgent_failure", "p3_block_refused"}.issubset(urgent_codes))
+
+    def test_unhandled_kernel_gp_detected_and_forwarded_in_source(self) -> None:
+        sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff9999",
+            "2.0 kstuff-k: #12 unhandled kernel #GP rip=ffffffff80123456 errc=0 rsp=fffffe0012345678",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, sample)
+        codes = {f["code"] for f in report.findings}
+        self.assertIn("unhandled_kernel_gp", codes)
+
+        uelf_main = (Path(__file__).resolve().parents[1] / "src/uelf/main.c").read_text(encoding="utf-8")
+        self.assertIn("RETURN_GENERIC_DECRYPT(0);", uelf_main)
+        self.assertIn("if(__builtin_expect(!handled && intno == 13, 0))", uelf_main)
+        self.assertIn("goto from_userspace;", uelf_main)
+
+    def test_dlc_diag_traces_and_multi_fw_layout(self) -> None:
+        sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff1234",
+            "1.1 kstuff-ng: DIAG fwver=0x1440; entering CFI/int3-hook setup",
+            "1.2 kstuff-ng: dlc diag skip npent fw=0x1440 off=+0x6da20 got=554889e541574156",
+            "1.3 kstuff-ng: dlc diag hooks installed fw=0x1440 active=3/4 disp=+0x17a0 mount=+0x804180 pkg=+0x822df0 npent=+0x0 wrapper=0x880000000 data=0x880004000",
+            "2.0 kstuff-k: #1 t=100 ! fpkg trace stage=20 value=0x10002",
+            "2.1 kstuff-k: #2 t=110 ! fpkg trace stage=22 value=0x1",
+            "2.2 kstuff-k: #3 t=120 ! fpkg trace stage=24 value=0x0",
+            "2.3 kstuff-k: #4 t=130 ! fpkg trace stage=25 value=0x0",
+            "2.4 kstuff-k: #5 t=140 ! fpkg trace stage=23 value=0x0",
+            "2.5 kstuff-k: #6 t=150 ! fpkg trace stage=21 value=0x0",
+            "2.6 kstuff-k: #7 t=160 ! fpkg trace stage=30 value=0x5",
+            "2.7 kstuff-k: #8 t=170 ! fpkg trace stage=31 value=0x80e9000f",
+        ]
+        report = analyze_kstuff_log.analyze_session(1, sample)
+        self.assertIsNotNone(report.dlc_diag_hooks)
+        assert report.dlc_diag_hooks is not None
+        self.assertEqual(report.dlc_diag_hooks["active"], 3)
+        self.assertEqual(report.dlc_diag_hooks["mount"], "0x804180")
+        self.assertEqual(report.dlc_diag_hooks["pkg"], "0x822df0")
+        self.assertEqual(report.dlc_diag_hooks["npent"], "0x0")
+        self.assertEqual(report.dlc_diag_stats["AppContent"]["calls"], 1)
+        self.assertEqual(report.dlc_diag_stats["AppContent"]["returns"], 1)
+        self.assertEqual(report.dlc_diag_stats["NpEntitlementAccess"]["nonzero_returns"], 1)
+        self.assertEqual(report.dlc_diag_stats["NpEntitlementAccess"]["error_codes"], ["0x80e9000f"])
+        self.assertEqual(
+            report.dlc_diag_timeline,
+            [
+                "AddcontMountPkg(0x0) -> 0x0",
+                "MountAddcont(0x1) -> 0x0",
+                "AppContent(0x10002) -> 0x0",
+                "NpEntitlementAccess(0x5) -> 0x80e9000f",
+            ],
+        )
+        codes = {f["code"] for f in report.findings}
+        self.assertIn("dlc_diag_partial_hooks", codes)
+        rendered = analyze_kstuff_log.format_text(Path("dlc.log"), [report])
+        self.assertIn("dlc_diag: hooks=3/4", rendered)
+        self.assertIn("NpEntitlementAccess(0x5) -> 0x80e9000f", rendered)
+
+        skipped_sample = [
+            "1.0 kstuff-ng: args ok rwpair=3/4 kpipe=ffff1234",
+            "1.1 kstuff-ng: dlc diag hooks skipped: unsupported ShellCore layout (fw=0x1360 kit=0)",
+        ]
+        skipped_report = analyze_kstuff_log.analyze_session(1, skipped_sample)
+        self.assertIn("dlc_diag_hooks_skipped", {f["code"] for f in skipped_report.findings})
+
+        core_main = (Path(__file__).resolve().parents[1] / "src/core/core_main.c").read_text(encoding="utf-8")
+        self.assertIn("shellcore_dlc_diag_layout_for(fwver, &layout)", core_main)
+        self.assertIn("dlc diag hooks installed ", core_main)
 
 
 if __name__ == "__main__":

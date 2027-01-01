@@ -277,7 +277,7 @@ static inline int handle_generic_decrypt_trap(uint64_t* regs)
     log_msg("uelf: unhandled debug trap\n");
     log_word(regs[RIP]);
     log_word(16);
-    RETURN_GENERIC_DECRYPT(1);
+    RETURN_GENERIC_DECRYPT(0);
 }
 
 #ifndef FREEBSD
@@ -294,14 +294,18 @@ static inline int is_fself_trap_rip(uint64_t rip)
 // Any thread that read the poisoned owner faults here, so match on the value rather than a one-shot flag.
 static int try_handle_gp_probe(uint64_t* regs)
 {
+#if KSTUFF_FPKG_P2
+    if(try_handle_fpkg_outer_read_fault(regs))
+        return 1;
+#endif
 #if KSTUFF_FSELF_P3
     if(try_handle_fself_p3_gp(regs))
         return 1;
 #endif
 #if KSTUFF_FPKG_P2
-    // Per-scope cleanup-mutex plants (encoding scope slot in bits 8..10) must win over any stale kms/lock tag left in r13/rcx.
+    // Per-scope cleanup-mutex plants (encoding scope slot in bits 8..10; mask mtx flag bits 0..2 too) must win over any stale kms/lock tag left in r13/rcx.
     for(int i = 0; i <= R15; i++)
-        if((regs[i] & ~KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK) == KSTUFF_CLEANUP_MTX_POISON)
+        if((regs[i] & ~(KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK | 0x7ull)) == KSTUFF_CLEANUP_MTX_POISON)
             return fpkg_p2_handle_cleanup_gp(regs, i);
 #endif
     int reg = -1;
@@ -372,6 +376,8 @@ static inline int handle_kernel_trap_fast(uint64_t* regs, uint64_t rip)
         return 1;
 #endif
 #if KSTUFF_FPKG_P2
+    if(try_handle_fpkg_outer_read_return(regs))
+        return 1;
     if(try_handle_fpkg_p2_return(regs))
         return 1;
 #endif
@@ -451,6 +457,7 @@ void handle(uint64_t* regs)
     METRIC_INC(handle_entries);
     const int initial_from_user = !!(regs[CS] & 3);
     const int initial_from_copyio = !!(regs[EFLAGS] & 0x40000);
+    const uint64_t initial_eflags = regs[EFLAGS];
     const uint64_t rip = regs[RIP];
     if(initial_from_user)
         METRIC_INC(handle_from_userspace_entries);
@@ -472,10 +479,21 @@ void handle(uint64_t* regs)
     && __builtin_expect(intno != 3, 1))
     {
 #ifndef FREEBSD
-        handle_kernel_trap_fast(regs, rip);
+        const int handled = handle_kernel_trap_fast(regs, rip);
 #else
-        handle_generic_decrypt_trap(regs);
+        const int handled = handle_generic_decrypt_trap(regs);
 #endif
+        if(__builtin_expect(!handled && intno == 13, 0))
+        {
+            // Never iret back to an unclaimed kernel #GP: RF does not suppress #GP,
+            // so retrying the same RIP loops forever as a silent hang with no panic.
+#ifndef FREEBSD
+            KLOGK(KLOGK_URGENT, "unhandled kernel #GP rip=%lx errc=%lx rsp=%lx",
+                  rip, regs[ERRC], regs[RSP]);
+#endif
+            regs[EFLAGS] = initial_eflags;
+            goto from_userspace;
+        }
         RETURN_HANDLE();
     }
     else if(!initial_from_user && !initial_from_copyio

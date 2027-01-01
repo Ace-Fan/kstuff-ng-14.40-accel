@@ -69,8 +69,10 @@ _RE_R0GDB_RESTORE_AFFINITY_FAIL = re.compile(
 _RE_CRYPTO_URGENT_FAIL = re.compile(
     r"kstuff-k:.*?crypto\s+((?:unreadable message=|rejected fake handle|fpu enter failed|xts failed|hmac failed|mixed fake and native|resume push failed).*)$"
 )
+_RE_CRYPTO_REJECTED_HANDLE = re.compile(r"rejected fake handle\b.*?\bhandle=([0-9a-fA-F]+)")
 _RE_P3_BLOCK_REFUSED = re.compile(r"kstuff-k:.*?(P3 block refused\s+.*)$")
 _RE_P3_CTX_ALIAS = re.compile(r"kstuff-k:.*?(P3 loadable ctx alias\s+.*)$")
+_RE_UNHANDLED_KGP = re.compile(r"kstuff-k:.*?(unhandled kernel #GP\s+.*)$")
 _RE_PPFSCLEANUP_WMESG = re.compile(r"wmesg=ppfscleanup")
 _RE_CLEANUP_ERR40 = re.compile(r"cleanup_a53io_pkg_keys\(\).*error=-40")
 _RE_CLEANUP_EMULATED = re.compile(
@@ -83,6 +85,37 @@ _RE_ASLR_SUMMARY = re.compile(
 _RE_POST_WAKE_EIO = re.compile(
     r"(\[IOD\].*?ec:\s*0x2c|a53error=0x5|ppfs_wait_a53io_result\(\).*?error=5|\[PlayGoCore\]\[ReportCorruptPackageError\])"
 )
+_RE_P2_CFG = re.compile(r"DIAG P2 cfg mount_arm=(\d+)")
+_RE_P2_CLEANUP_EXT = re.compile(
+    r"DIAG P2 cleanup planted=(\d+)\s+emulated=(\d+)\s+last_fail=(0x[0-9a-fA-F]+)\s+"
+    r"armed=(\d+)\s+contested=(\d+)\s+foreign=(\d+)\s+rearm_race=(\d+)\s+arm_err=(\d+)"
+)
+_RE_P2_IDX_REATTACH = re.compile(r"DIAG P2 idx .*?parked_reattach=(\d+)")
+_RE_P2_LIFE_TEMP = re.compile(r"DIAG P2 life .*?temp_arms=(\d+)")
+_RE_P2_CLEANUP_CONTESTED = re.compile(r"P2 cleanup contested\s+(word=0x[0-9a-fA-F]+.*)")
+_RE_P2_CLEANUP_FOREIGN = re.compile(r"P2 cleanup foreign\s+(td=[0-9a-fA-F]+.*)")
+_RE_P2_KMS_REATTACH_LINE = re.compile(r"P2 idx parked-reattach\s+(waiters=0x[0-9a-fA-F]+)")
+_RE_S3_PATCH_ORIG = re.compile(r"DIAG S3 patch \d+ off=0x[0-9a-fA-F]+ sz=\d+ orig=([0-9a-fA-F]{2,})(?:\s|$)")
+_RE_RIF_IOCTL_SKIPPED = re.compile(r"DIAG RIF ioctl result bypass skipped:\s*(.+)$")
+_RE_DLC_DIAG_INSTALLED = re.compile(
+    r"dlc diag hooks installed\s+(?:fw=0x([0-9a-fA-F]+)\s+)?(?:active=(\d+)/(\d+)\s+)?"
+    r"disp=\+0x([0-9a-fA-F]+)\s+mount=\+0x([0-9a-fA-F]+)\s+"
+    r"pkg=\+0x([0-9a-fA-F]+)\s+npent=\+0x([0-9a-fA-F]+)"
+)
+_RE_DLC_DIAG_SKIP_HOOK = re.compile(r"dlc diag skip\s+(\w+)\s+(.+)$")
+_RE_DLC_DIAG_SKIPPED_ALL = re.compile(r"dlc diag hooks skipped:\s*(.+)$")
+_RE_DLC_TRACE = re.compile(r"fpkg trace stage=(\d+)\s+value=0x([0-9a-fA-F]+)")
+
+_DLC_STAGE_MAP: dict[int, tuple[str, str]] = {
+    20: ("AppContent", "in"),
+    21: ("AppContent", "out"),
+    22: ("MountAddcont", "in"),
+    23: ("MountAddcont", "out"),
+    24: ("AddcontMountPkg", "in"),
+    25: ("AddcontMountPkg", "out"),
+    30: ("NpEntitlementAccess", "in"),
+    31: ("NpEntitlementAccess", "out"),
+}
 
 
 @dataclass
@@ -114,8 +147,32 @@ class SessionReport:
     p3_lock_heals: int = 0
     p3_lock_rearms: int = 0
     aslr_notf_last: dict[str, int] | None = None
+    p2_mount_arm: int | None = None
+    p2_cleanup_last: dict[str, str | int] | None = None
+    p2_kms_parked_reattach: int = 0
+    p2_temp_unmount_arms: int = 0
+    s3_orig_captured: int = 0
+    dlc_diag_hooks: dict[str, str | int] | None = None
+    dlc_diag_skipped_hooks: list[str] = field(default_factory=list)
+    dlc_diag_stats: dict[str, dict[str, object]] = field(default_factory=dict)
+    dlc_diag_timeline: list[str] = field(default_factory=list)
     findings: list[dict[str, str]] = field(default_factory=list)
     last_lines: list[str] = field(default_factory=list)
+
+
+def _native_sbl_collision_handle(detail: str) -> str | None:
+    """Return formatted handle if a rejected-fake-handle line is a random native SBL 0x13 collision."""
+    m = _RE_CRYPTO_REJECTED_HANDLE.search(detail)
+    if not m:
+        return None
+    h = int(m.group(1), 16)
+    if ((h >> 24) & 0xFF) != 0x13:
+        return None
+    gen = (h >> 8) & 0xFFFF
+    slot = h & 0xFF
+    if slot > 63 or gen >= 0x1000:
+        return f"0x{h:08x}"
+    return None
 
 
 def _add_finding(
@@ -184,9 +241,12 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
     saw_post_wake_eio: str | None = None
     saw_cleanup_err40 = False
     saw_cleanup_emulated_after_err40 = False
+    native_sbl_collisions = 0
+    native_sbl_collision_handles: list[str] = []
     saw_wmesg_ppfscleanup = False
     segv_fault: str | None = None
     segv_rip: str | None = None
+    dlc_pending: dict[str, list[str]] = {}
 
     for raw in lines:
         line = raw.strip()
@@ -349,11 +409,22 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
             }
         if m := _RE_VERIFY_XO.search(line):
             n_val = int(m.group(2))
+            v_int = int(m.group(3), 16)
             v_hex = f"0x{m.group(3).lower()}"
-            if v_hex not in report.p3_verify_xo_values:
-                report.p3_verify_xo_values.append(v_hex)
-            if n_val == 65535:
+            # Only flag n=65535 when word8 is actually PS5 XO-eligible
+            # (matching fself_p3_deny_xo: ((w>>8)&0xf)+((w>>20)&0xf00) in {0x101, 0x102}).
+            xo_kind = ((v_int >> 8) & 0xF) + ((v_int >> 20) & 0xF00)
+            if n_val == 65535 and xo_kind in (0x101, 0x102):
                 report.p3_verify_xo_unlisted += 1
+                if v_hex not in report.p3_verify_xo_values:
+                    report.p3_verify_xo_values.append(v_hex)
+        if m := _RE_RIF_IOCTL_SKIPPED.search(line):
+            _add_finding(
+                report,
+                "rif_ioctl_bypass_skipped",
+                "ShellCore RIF ioctl scan",
+                f"DIAG RIF ioctl result bypass skipped: {m.group(1).strip()}",
+            )
         if m := _RE_P3_WATCH.search(line):
             report.p3_watch_stuck = max(report.p3_watch_stuck, int(m.group(1)))
             report.p3_watch_strands = max(report.p3_watch_strands, int(m.group(2)))
@@ -433,12 +504,19 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
                 f"r0gdb_restore_affinity failed {m.group(1)}".strip(),
             )
         if m := _RE_CRYPTO_URGENT_FAIL.search(line):
-            _add_finding(
-                report,
-                "crypto_urgent_failure",
-                "PR #40 diagnostics",
-                m.group(1).strip(),
-            )
+            detail = m.group(1).strip()
+            collided = _native_sbl_collision_handle(detail)
+            if collided is not None:
+                native_sbl_collisions += 1
+                if collided not in native_sbl_collision_handles:
+                    native_sbl_collision_handles.append(collided)
+            else:
+                _add_finding(
+                    report,
+                    "crypto_urgent_failure",
+                    "PR #40 diagnostics",
+                    detail,
+                )
         if m := _RE_P3_BLOCK_REFUSED.search(line):
             _add_finding(
                 report,
@@ -453,6 +531,13 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
                 "PR #59 / EchoStretch#147",
                 m.group(1).strip(),
             )
+        if m := _RE_UNHANDLED_KGP.search(line):
+            _add_finding(
+                report,
+                "unhandled_kernel_gp",
+                "Issue #60",
+                m.group(1).strip(),
+            )
         if _RE_PPFSCLEANUP_WMESG.search(line):
             saw_wmesg_ppfscleanup = True
         if _RE_CLEANUP_ERR40.search(line):
@@ -460,6 +545,119 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
             saw_cleanup_emulated_after_err40 = False
         elif saw_cleanup_err40 and _RE_CLEANUP_EMULATED.search(line):
             saw_cleanup_emulated_after_err40 = True
+        if m := _RE_P2_CFG.search(line):
+            report.p2_mount_arm = int(m.group(1))
+        if m := _RE_P2_CLEANUP_EXT.search(line):
+            report.p2_cleanup_last = {
+                "planted": int(m.group(1)),
+                "emulated": int(m.group(2)),
+                "last_fail": m.group(3),
+                "armed": int(m.group(4)),
+                "contested": int(m.group(5)),
+                "foreign": int(m.group(6)),
+                "rearm_race": int(m.group(7)),
+                "arm_err": int(m.group(8)),
+            }
+        if m := _RE_P2_IDX_REATTACH.search(line):
+            report.p2_kms_parked_reattach = max(report.p2_kms_parked_reattach, int(m.group(1)))
+        if m := _RE_P2_LIFE_TEMP.search(line):
+            report.p2_temp_unmount_arms = max(report.p2_temp_unmount_arms, int(m.group(1)))
+        if m := _RE_P2_CLEANUP_CONTESTED.search(line):
+            _add_finding(
+                report,
+                "p2_cleanup_contested",
+                "PR #72 / 14.42 ppfs triage",
+                f"Contested/flagged cleanup ctx->mtx restore ({m.group(1).strip()})",
+            )
+        if m := _RE_P2_CLEANUP_FOREIGN.search(line):
+            _add_finding(
+                report,
+                "p2_cleanup_foreign",
+                "PR #72 / 14.42 ppfs triage",
+                f"Foreign/non-cleanup hit on ctx->mtx poison ({m.group(1).strip()})",
+            )
+        if m := _RE_P2_KMS_REATTACH_LINE.search(line):
+            _add_finding(
+                report,
+                "p2_kms_parked_reattach",
+                "PR #72 / kms waiter tracking",
+                f"Reattached stripped kms waiter bits ({m.group(1).strip()})",
+            )
+        if _RE_S3_PATCH_ORIG.search(line):
+            report.s3_orig_captured += 1
+
+        if m := _RE_DLC_DIAG_INSTALLED.search(line):
+            disp_off = f"0x{int(m.group(4), 16):x}"
+            mount_off = f"0x{int(m.group(5), 16):x}"
+            pkg_off = f"0x{int(m.group(6), 16):x}"
+            npent_off = f"0x{int(m.group(7), 16):x}"
+            active = (
+                int(m.group(2))
+                if m.group(2) is not None
+                else sum(
+                    1
+                    for off in (disp_off, mount_off, pkg_off, npent_off)
+                    if off != "0x0"
+                )
+            )
+            total = int(m.group(3)) if m.group(3) is not None else 4
+            report.dlc_diag_hooks = {
+                "fw": f"0x{m.group(1).lower()}" if m.group(1) else (report.firmware or "unknown"),
+                "active": active,
+                "total": total,
+                "disp": disp_off,
+                "mount": mount_off,
+                "pkg": pkg_off,
+                "npent": npent_off,
+            }
+        if m := _RE_DLC_DIAG_SKIP_HOOK.search(line):
+            skip_entry = f"{m.group(1)} ({m.group(2).strip()})"
+            if skip_entry not in report.dlc_diag_skipped_hooks:
+                report.dlc_diag_skipped_hooks.append(skip_entry)
+        if m := _RE_DLC_DIAG_SKIPPED_ALL.search(line):
+            _add_finding(
+                report,
+                "dlc_diag_hooks_skipped",
+                "ShellCore DLC diagnostic layout",
+                f"dlc diag hooks skipped: {m.group(1).strip()}",
+            )
+        if m := _RE_DLC_TRACE.search(line):
+            stage = int(m.group(1))
+            if stage in _DLC_STAGE_MAP:
+                hook_name, direction = _DLC_STAGE_MAP[stage]
+                val_u32 = int(m.group(2), 16) & 0xFFFFFFFF
+                val_hex = f"0x{val_u32:x}"
+                entry = report.dlc_diag_stats.setdefault(
+                    hook_name,
+                    {
+                        "calls": 0,
+                        "returns": 0,
+                        "unique_args": [],
+                        "nonzero_returns": 0,
+                        "error_codes": [],
+                    },
+                )
+                if direction == "in":
+                    entry["calls"] = int(entry["calls"]) + 1
+                    uniq_args = entry["unique_args"]
+                    assert isinstance(uniq_args, list)
+                    if val_hex not in uniq_args and len(uniq_args) < 32:
+                        uniq_args.append(val_hex)
+                    dlc_pending.setdefault(hook_name, []).append(val_hex)
+                else:
+                    entry["returns"] = int(entry["returns"]) + 1
+                    if val_u32 != 0:
+                        entry["nonzero_returns"] = int(entry["nonzero_returns"]) + 1
+                        err_codes = entry["error_codes"]
+                        assert isinstance(err_codes, list)
+                        if val_hex not in err_codes and len(err_codes) < 32:
+                            err_codes.append(val_hex)
+                    stack = dlc_pending.get(hook_name)
+                    arg_hex = stack.pop() if stack else "?"
+                    if len(report.dlc_diag_timeline) < 64:
+                        report.dlc_diag_timeline.append(
+                            f"{hook_name}({arg_hex}) -> {val_hex}"
+                        )
 
     # Post-scan structural findings
     if saw_post_wake_eio is not None:
@@ -529,11 +727,20 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
             f"DIAG P3 fself last_fail={report.p3_fself_last['last_fail']}",
         )
 
+    if native_sbl_collisions > 0:
+        _add_finding(
+            report,
+            "crypto_native_handle_collision",
+            "Native SBL 0x13 prefix collision (harmless)",
+            f"rejected fake handle matched random native SBL handle(s) {', '.join(native_sbl_collision_handles)} "
+            f"({native_sbl_collisions}x); build predates is_issued_fake_handle()",
+        )
+
     if report.p3_file_drop_max > 0:
         _add_finding(
             report,
             "p3_file_log_drop",
-            "Issue #43 / PR #44 (KSTUFF_P3_FILE_LOG=0)",
+            "Issue #43 / PR #44 (KSTUFF_P3_FILE_LOG=1 minimal or 0 off)",
             f"/data/kstuff_p3.log queue dropped up to {report.p3_file_drop_max} line(s)",
         )
     if report.p3_klog_drop_max > 0:
@@ -547,7 +754,7 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
         _add_finding(
             report,
             "p3_fsync_slow",
-            "EchoStretch#118 / PR #44 (KSTUFF_P3_FILE_LOG=0)",
+            "EchoStretch#118 / PR #44 (minimal file log / throttled fsync)",
             f"/data/kstuff_p3.log fsync blocked up to {report.p3_fsync_slow_max_ms} ms",
         )
     if report.p3_lock_heals > 0:
@@ -556,6 +763,44 @@ def analyze_session(index: int, lines: list[str]) -> SessionReport:
             "p3_lock_healed",
             "P3 lock recovery",
             f"heals={report.p3_lock_heals}, rearms={report.p3_lock_rearms}",
+        )
+    if report.p2_cleanup_last:
+        c = report.p2_cleanup_last
+        if int(c["contested"]) > 0:
+            _add_finding(
+                report,
+                "p2_cleanup_contested",
+                "PR #72 / 14.42 ppfs triage",
+                f"contested={c['contested']} (last_fail={c['last_fail']})",
+            )
+        if int(c["rearm_race"]) > 0:
+            _add_finding(
+                report,
+                "p2_cleanup_rearm_race",
+                "PR #72 drain guard",
+                f"Drained {c['rearm_race']} in-flight rearm/foreign race(s) before disarm",
+            )
+        if int(c["arm_err"]) > 0:
+            _add_finding(
+                report,
+                "p2_cleanup_arm_error",
+                "PR #72 / EchoStretch#110",
+                f"arm_err={c['arm_err']} (last_fail={c['last_fail']})",
+            )
+    if report.p2_kms_parked_reattach > 0:
+        _add_finding(
+            report,
+            "p2_kms_parked_reattach",
+            "PR #72 / kms waiter tracking",
+            f"parked_reattach={report.p2_kms_parked_reattach}",
+        )
+    if report.dlc_diag_hooks and report.dlc_diag_skipped_hooks:
+        _add_finding(
+            report,
+            "dlc_diag_partial_hooks",
+            "ShellCore DLC diagnostic layout",
+            f"Installed {report.dlc_diag_hooks['active']}/{report.dlc_diag_hooks['total']}; "
+            f"skipped: {', '.join(report.dlc_diag_skipped_hooks)}",
         )
 
     non_empty = [ln.strip() for ln in lines if ln.strip()]
@@ -612,6 +857,47 @@ def format_text(path: Path, sessions: list[SessionReport]) -> str:
                 f"  aslr_notf: arm={a['arm']} disarm={a['disarm']} gp={a['gp']} "
                 f"hijacks={a['hijacks']} applied={a['applied']}"
             )
+        if s.p2_mount_arm is not None or s.p2_cleanup_last or s.s3_orig_captured:
+            parts: list[str] = []
+            if s.p2_mount_arm is not None:
+                parts.append(f"mount_arm={s.p2_mount_arm}")
+            if s.p2_cleanup_last:
+                c = s.p2_cleanup_last
+                parts.append(
+                    f"cleanup(p={c['planted']},e={c['emulated']},arm={c['armed']},"
+                    f"ct={c['contested']},fg={c['foreign']},rr={c['rearm_race']},"
+                    f"err={c['arm_err']},fail={c['last_fail']})"
+                )
+            if s.p2_temp_unmount_arms:
+                parts.append(f"temp_arms={s.p2_temp_unmount_arms}")
+            if s.p2_kms_parked_reattach:
+                parts.append(f"kms_reattach={s.p2_kms_parked_reattach}")
+            if s.s3_orig_captured:
+                parts.append(f"s3_orig={s.s3_orig_captured}")
+            out.append(f"  p2: {' '.join(parts)}")
+        if s.dlc_diag_hooks or s.dlc_diag_stats:
+            dlc_parts: list[str] = []
+            if s.dlc_diag_hooks:
+                h = s.dlc_diag_hooks
+                dlc_parts.append(
+                    f"hooks={h['active']}/{h['total']}"
+                    f"(disp=+{h['disp']},mount=+{h['mount']},pkg=+{h['pkg']},npent=+{h['npent']})"
+                )
+            for name in ("AppContent", "NpEntitlementAccess", "MountAddcont", "AddcontMountPkg"):
+                st = s.dlc_diag_stats.get(name)
+                if not st:
+                    continue
+                summary = f"{name}(in={st['calls']},out={st['returns']}"
+                if int(st["nonzero_returns"]) > 0:
+                    summary += f",nz={st['nonzero_returns']}"
+                summary += ")"
+                dlc_parts.append(summary)
+            out.append(f"  dlc_diag: {' '.join(dlc_parts)}")
+            if s.dlc_diag_timeline:
+                preview = "; ".join(s.dlc_diag_timeline[:8])
+                if len(s.dlc_diag_timeline) > 8:
+                    preview += f"; ... (+{len(s.dlc_diag_timeline) - 8} more)"
+                out.append(f"  dlc_trace: {preview}")
         for finding in s.findings:
             out.append(
                 f"  [!] {finding['code']} ({finding['issue_hint']}): {finding['detail']}"

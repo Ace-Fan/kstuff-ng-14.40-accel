@@ -3,15 +3,26 @@
 #include "shared_area.h"
 #include "fakekeys.h"
 #include "fpkg-control.h"
+#include "fpkg_keyed.h"
 #include "fpkg-firmware-profile.h"
 #include <errno.h>
 
-static int is_resume_synthetic_or_native_fake_pair(uint32_t xts, uint32_t cmac,
+static int is_resume_synthetic_or_native_fake_pair(uint64_t context, uint32_t xts,
+                                                   uint32_t cmac,
                                                    uint32_t xts_index,
                                                    uint32_t cmac_index)
 {
-    if(xts == UINT32_MAX - 2U && cmac == UINT32_MAX - 3U)
-        return 1;
+    if(kstuff_fpkg_xts_handle_is_synthetic(xts)
+    && cmac == KSTUFF_FPKG_CMAC_HANDLE)
+    {
+        int entry = kstuff_fpkg_keyed_entry(xts);
+        if(entry < 0)
+            return 1; /* plaintext sentinel pair */
+        const struct kstuff_fpkg_keyed_slot* slot = fpkg_keyed_of_ctx(context);
+        return slot && fpkg_keyed_handle(slot) == xts
+            && xts_index == fpkg_keyed_index(slot)
+            && cmac_index == FPKG_KEYTAB_CMAC_ID;
+    }
 #if KSTUFF_FPKG_P2
     /* Native AES-XTS debug PS5 FPKGs allocate 0x13<gen:16><idx+1:8> fake
      * handles paired with synthetic A53IO indices (0xff / 0xfe) and are not
@@ -127,7 +138,7 @@ int try_schedule_fpkg_resume_worker(uint64_t *regs, const uint64_t *args,
                          sizeof(worker_type)) &&
        !copy_from_kernel(&worker_suspend, worker + 0xe5,
                          sizeof(worker_suspend)) &&
-       is_resume_synthetic_or_native_fake_pair(xts, cmac, xts_index, cmac_index) &&
+       is_resume_synthetic_or_native_fake_pair(context, xts, cmac, xts_index, cmac_index) &&
        xts_index != UINT32_MAX && cmac_index != UINT32_MAX &&
        pending == 1 && (worker_type & 0x20) && (worker_suspend & 1))
     {

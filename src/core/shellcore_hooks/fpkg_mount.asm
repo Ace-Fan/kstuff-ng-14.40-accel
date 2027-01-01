@@ -31,8 +31,19 @@ BITS 64
 %define FPKG_FIH_SIZE                     0x1000
 %define FPKG_SUPERBLOCK_SIZE              0x5A0
 %define FPKG_CNT_HEADER_SIZE              0x100
-%define FPKG_STAGING_SIZE                 (FPKG_FIH_SIZE + FPKG_SUPERBLOCK_SIZE + FPKG_CNT_HEADER_SIZE)
-%define FPKG_STACK_SIZE                   0x16B8
+%define FPKG_CNT_VERIFIER_SIZE            0x20
+%define FPKG_CNT_VERIFIER_POS             (FPKG_FIH_SIZE + FPKG_SUPERBLOCK_SIZE + FPKG_CNT_HEADER_SIZE)
+%define FPKG_STAGING_SIZE                 (FPKG_CNT_VERIFIER_POS + FPKG_CNT_VERIFIER_SIZE)
+%define FPKG_LOCAL_CNT_POS                (FPKG_STAGING_SIZE)
+%define FPKG_LOCAL_TABLE_POS              (FPKG_STAGING_SIZE + 8)
+%define FPKG_LOCAL_ENTRIES                (FPKG_STAGING_SIZE + 0x10)
+%define FPKG_STACK_SIZE                   0x16E8
+%define FPKG_CNT_ENTRY_COUNT              0x10
+%define FPKG_CNT_ENTRY_TABLE              0x18
+%define FPKG_CNT_ENTRY_SIZE               0x20
+%define FPKG_CNT_ENTRY_KEYS               0x0010
+%define FPKG_CNT_MAX_ENTRIES              0x400
+%define FPKG_CNT_KEYS_VERIFIER_OFFSET     0x40
 %define FPKG_FIH_SIGNED_OFFSET            0x05
 %define FPKG_FIH_CNT_OFFSET               0x58
 
@@ -203,6 +214,62 @@ fpkg_mount_hook:
     call fpkg_control
     jmp .close_and_call_original
 .cnt_magic_ok:
+    ; Locate the embedded CNT KEYS entry and snapshot its 0x20-byte verifier.
+    mov rax, [rsp + FPKG_FIH_CNT_OFFSET]
+    mov [rsp + FPKG_LOCAL_CNT_POS], rax
+    mov rdx, rax
+    shr rdx, 40
+    jnz .cnt_verifier_failed
+    mov eax, [rsp + FPKG_FIH_SIZE + FPKG_SUPERBLOCK_SIZE + FPKG_CNT_ENTRY_COUNT]
+    bswap eax
+    mov [rsp + FPKG_LOCAL_ENTRIES], eax
+    dec eax
+    cmp eax, FPKG_CNT_MAX_ENTRIES
+    jae .cnt_verifier_failed
+    mov eax, [rsp + FPKG_FIH_SIZE + FPKG_SUPERBLOCK_SIZE + FPKG_CNT_ENTRY_TABLE]
+    bswap eax
+    add rax, [rsp + FPKG_LOCAL_CNT_POS]
+    mov [rsp + FPKG_LOCAL_TABLE_POS], rax
+.cnt_find_keys:
+    mov edi, ebx
+    lea rsi, [rsp + FPKG_CNT_VERIFIER_POS]
+    mov edx, FPKG_CNT_ENTRY_SIZE
+    mov rcx, [rsp + FPKG_LOCAL_TABLE_POS]
+    call .pread_exact
+    test eax, eax
+    jnz .cnt_verifier_failed
+    mov eax, [rsp + FPKG_CNT_VERIFIER_POS]
+    bswap eax
+    cmp eax, FPKG_CNT_ENTRY_KEYS
+    je .cnt_keys_found
+    add qword [rsp + FPKG_LOCAL_TABLE_POS], FPKG_CNT_ENTRY_SIZE
+    dec dword [rsp + FPKG_LOCAL_ENTRIES]
+    jnz .cnt_find_keys
+    jmp .cnt_verifier_failed
+.cnt_keys_found:
+    mov eax, [rsp + FPKG_CNT_VERIFIER_POS + 0x14]
+    bswap eax
+    cmp eax, (FPKG_CNT_KEYS_VERIFIER_OFFSET + FPKG_CNT_VERIFIER_SIZE)
+    jb .cnt_verifier_failed
+    mov ecx, [rsp + FPKG_CNT_VERIFIER_POS + 0x10]
+    bswap ecx
+    add rcx, [rsp + FPKG_LOCAL_CNT_POS]
+    add rcx, FPKG_CNT_KEYS_VERIFIER_OFFSET
+    mov edi, ebx
+    lea rsi, [rsp + FPKG_CNT_VERIFIER_POS]
+    mov edx, FPKG_CNT_VERIFIER_SIZE
+    call .pread_exact
+    test eax, eax
+    jnz .cnt_verifier_failed
+    jmp .cnt_verifier_ok
+.cnt_verifier_failed:
+    mov esi, FPKG_CONTROL_TRACE
+    mov edx, 17                    ; rejected: CNT keys verifier unavailable
+    mov r8, [rsp + FPKG_LOCAL_CNT_POS]
+    xor r9d, r9d
+    call fpkg_control
+    jmp .close_and_call_original
+.cnt_verifier_ok:
     mov esi, FPKG_CONTROL_TRACE
     mov edx, 15                    ; native debug package accepted
     mov r8, [rsp + FPKG_FIH_SIZE + FPKG_SUPERBLOCK_SIZE]
@@ -213,6 +280,11 @@ fpkg_mount_hook:
     jmp .close_and_begin
 
 .staging_accept_plaintext:
+    xor eax, eax
+    mov [rsp + FPKG_CNT_VERIFIER_POS], rax
+    mov [rsp + FPKG_CNT_VERIFIER_POS + 8], rax
+    mov [rsp + FPKG_CNT_VERIFIER_POS + 0x10], rax
+    mov [rsp + FPKG_CNT_VERIFIER_POS + 0x18], rax
     mov esi, FPKG_CONTROL_TRACE
     mov edx, 16                    ; plaintext/no-auth marker accepted
     mov r8, [rsp + FPKG_FIH_SIZE + FPKG_SUPERBLOCK_MODE_OFFSET]

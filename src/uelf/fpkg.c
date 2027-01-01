@@ -9,6 +9,7 @@
 #include "fpu.h"
 #include "fpkg-control.h"
 #include "fpkg-firmware-profile.h"
+#include "fpkg_keyed.h"
 #include "klogk.h"
 
 extern char sceSblServiceMailbox[];
@@ -40,8 +41,9 @@ enum {
     FPKG_FIH_SIZE = 0x1000,
     FPKG_SUPERBLOCK_SIZE = 0x5a0,
     FPKG_CNT_HEADER_SIZE = 0x100,
+    FPKG_CNT_VERIFIER_SIZE = 0x20,
     FPKG_STAGING_SIZE = FPKG_FIH_SIZE + FPKG_SUPERBLOCK_SIZE
-                      + FPKG_CNT_HEADER_SIZE,
+                      + FPKG_CNT_HEADER_SIZE + FPKG_CNT_VERIFIER_SIZE,
     FPKG_CONTROL_BEGIN = 1,
     FPKG_CONTROL_WRITE = 2,
     FPKG_CONTROL_CHECK = 3,
@@ -81,6 +83,7 @@ static void reset_fpkg_transient_state(void)
                      __ATOMIC_RELEASE);
     __atomic_store_n(&shared_area.fpkg_plaintext_key_pairs_reserved, 0,
                      __ATOMIC_RELEASE);
+    fpkg_keyed_reset_transient();
 }
 
 /*
@@ -521,6 +524,7 @@ static int begin_current_fpkg_plaintext_staging(uint64_t td)
     memset(staging->fih, 0, sizeof(staging->fih));
     memset(staging->superblock, 0, sizeof(staging->superblock));
     memset(staging->cnt_header, 0, sizeof(staging->cnt_header));
+    memset(staging->verifier, 0, sizeof(staging->verifier));
     __atomic_store_n(&staging->bytes_written, 0, __ATOMIC_RELEASE);
     return 0;
 }
@@ -561,10 +565,17 @@ static int write_current_fpkg_plaintext_staging(uint64_t td,
     {
         memcpy(staging->superblock + (offset - FPKG_FIH_SIZE), chunk, size);
     }
-    else
+    else if(offset < FPKG_FIH_SIZE + FPKG_SUPERBLOCK_SIZE + FPKG_CNT_HEADER_SIZE)
     {
         memcpy(staging->cnt_header
                    + (offset - FPKG_FIH_SIZE - FPKG_SUPERBLOCK_SIZE),
+               chunk, size);
+    }
+    else
+    {
+        memcpy(staging->verifier
+                   + (offset - FPKG_FIH_SIZE - FPKG_SUPERBLOCK_SIZE
+                      - FPKG_CNT_HEADER_SIZE),
                chunk, size);
     }
     __atomic_store_n(&staging->bytes_written, offset + size,
@@ -722,6 +733,41 @@ static void unregister_fake_handle(uint32_t handle)
         (void)unregister_fake_key(key, HANDLE_TO_GEN(handle));
 }
 
+/*
+ * Handles of the active native AES-XTS debug package.  The kernel derives
+ * its outer-crypto key index through the synthetic P2 sentinels (0xff/0xfe);
+ * these let handle_crypto_request map those sentinels back to the registered
+ * debug keys while the mount is alive and after the shellcore latch clears.
+ */
+static uint32_t s_fpkg_native_xts_handle;
+static uint32_t s_fpkg_native_cmac_handle;
+
+static void clear_fpkg_native_handles(uint32_t xts_handle, uint32_t cmac_handle)
+{
+    if(!xts_handle || s_fpkg_native_xts_handle == xts_handle)
+        s_fpkg_native_xts_handle = 0;
+    if(!cmac_handle || s_fpkg_native_cmac_handle == cmac_handle)
+        s_fpkg_native_cmac_handle = 0;
+    if(!xts_handle || __atomic_load_n(&shared_area.gp_probe.native_xts_handle, __ATOMIC_ACQUIRE) == xts_handle)
+        __atomic_store_n(&shared_area.gp_probe.native_xts_handle, 0, __ATOMIC_RELEASE);
+    if(!cmac_handle || __atomic_load_n(&shared_area.gp_probe.native_cmac_handle, __ATOMIC_ACQUIRE) == cmac_handle)
+        __atomic_store_n(&shared_area.gp_probe.native_cmac_handle, 0, __ATOMIC_RELEASE);
+}
+
+static int get_fpkg_native_sentinel_key(int cmac, uint8_t key[32], int* key_idx)
+{
+    uint32_t handle = cmac ? s_fpkg_native_cmac_handle
+                           : s_fpkg_native_xts_handle;
+    if(!handle)
+        return 0;
+    int idx = HANDLE_TO_IDX(handle);
+    if(idx < 0 || !get_fake_key(idx, HANDLE_TO_GEN(handle), key))
+        return 0;
+    if(key_idx)
+        *key_idx = idx;
+    return 1;
+}
+
 static void forget_current_fpkg_plaintext_key_pair(void)
 {
     uint64_t td;
@@ -748,6 +794,7 @@ static void clear_current_fpkg_plaintext_latch(int mount_failed)
     uint64_t td;
     if(get_current_fpkg_thread(&td))
         return;
+    fpkg_keyed_finish_mount(td, mount_failed);
     for(size_t i = 0; i < SHARED_FPKG_PLAINTEXT_LATCH_SLOTS; i++)
     {
         struct kstuff_fpkg_plaintext_latch* latch =
@@ -767,6 +814,9 @@ static void clear_current_fpkg_plaintext_latch(int mount_failed)
                 unregister_fake_handle((uint32_t)fake_xts);
             if(fake_cmac)
                 unregister_fake_handle((uint32_t)fake_cmac);
+            if(fake_xts || fake_cmac)
+                clear_fpkg_native_handles((uint32_t)fake_xts,
+                                          (uint32_t)fake_cmac);
             (void)release_fpkg_plaintext_key_pair(NULL, NULL);
         }
         __atomic_store_n(&latch->td, 0,
@@ -794,18 +844,64 @@ int control_fpkg_plaintext_request(uint64_t magic, uint64_t mode,
         || arg3 != KSTUFF_FPKG_CONTROL_READY_TOKEN
         || arg1 != 0
         || (arg2 & ~(KSTUFF_FPKG_READY_ENABLE |
-                       KSTUFF_FPKG_READY_RESET_TRANSIENT))
-        || ((arg2 & KSTUFF_FPKG_READY_RESET_TRANSIENT)
+                       KSTUFF_FPKG_READY_RESET_TRANSIENT |
+                       KSTUFF_FPKG_READY_KEYED))
+        || ((arg2 & (KSTUFF_FPKG_READY_RESET_TRANSIENT |
+                     KSTUFF_FPKG_READY_KEYED))
             && !(arg2 & KSTUFF_FPKG_READY_ENABLE)))
             return EINVAL;
         if(!(arg2 & KSTUFF_FPKG_READY_ENABLE))
         {
+            __atomic_store_n(&shared_area.fpkg_keyed.ready, 0,
+                             __ATOMIC_RELEASE);
             __atomic_store_n(&shared_area.fpkg_a53_patch_ready, 0,
                              __ATOMIC_RELEASE);
+            /* No keyed mount can legitimately be mid-handshake while the
+             * synthetic key range is disabled; reclaim interrupted slots. */
+            fpkg_keyed_reset_transient();
             return 0;
         }
         if(arg2 & KSTUFF_FPKG_READY_RESET_TRANSIENT)
             reset_fpkg_transient_state();
+        int keyed_ready = (arg2 & KSTUFF_FPKG_READY_KEYED)
+                          && shared_area.fpkg_keyed.kdata ? 1 : 0;
+        const uint64_t keyed_active = fpkg_keyed_count();
+        if(keyed_active && !keyed_ready)
+        {
+            KLOGK(KLOGK_URGENT,
+                  "P2 keyed readiness refused: %lu active keyed mounts without a verified key hook",
+                  (unsigned long)keyed_active);
+            __atomic_store_n(&shared_area.fpkg_keyed.ready, 0,
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&shared_area.fpkg_a53_patch_ready, 0,
+                             __ATOMIC_RELEASE);
+            return EBUSY;
+        }
+        if(keyed_ready && keyed_active)
+        {
+            if(__atomic_load_n(&shared_area.fpkg_keyed.refused,
+                               __ATOMIC_ACQUIRE))
+            {
+                KLOGK(KLOGK_URGENT,
+                      "P2 keyed readiness refused: table support disabled");
+                __atomic_store_n(&shared_area.fpkg_keyed.ready, 0,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(&shared_area.fpkg_a53_patch_ready, 0,
+                                 __ATOMIC_RELEASE);
+                return EIO;
+            }
+            if(fpkg_keyed_restore_table())
+            {
+                KLOGK(KLOGK_URGENT, "P2 keyed table restore failed; readiness refused");
+                __atomic_store_n(&shared_area.fpkg_keyed.ready, 0,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(&shared_area.fpkg_a53_patch_ready, 0,
+                                 __ATOMIC_RELEASE);
+                return EIO;
+            }
+        }
+        __atomic_store_n(&shared_area.fpkg_keyed.ready, keyed_ready,
+                         __ATOMIC_RELEASE);
         __atomic_store_n(&shared_area.fpkg_a53_patch_ready, 1,
                          __ATOMIC_RELEASE);
         return 0;
@@ -820,6 +916,10 @@ int control_fpkg_plaintext_request(uint64_t magic, uint64_t mode,
         *result = __atomic_load_n(
             &shared_area.fpkg_plaintext_key_pairs_outstanding,
             __ATOMIC_ACQUIRE);
+        if(fpkg_keyed_count())
+            *result |= KSTUFF_FPKG_ACTIVE_KEYED;
+        if(fpkg_keyed_no_sleep())
+            *result |= KSTUFF_FPKG_ACTIVE_NO_SLEEP;
         return 0;
     }
     if(mode == KSTUFF_FPKG_CONTROL_SHADOW_CONTEXT)
@@ -1166,6 +1266,9 @@ struct crypto_message_info
 };
 
 static struct crypto_request_cache s_crypto_request_cache;
+#if KSTUFF_FPKG_P2
+static unsigned s_native_crypto_diag_count;
+#endif
 
 static int crypto_request_emulated(uint64_t* regs, uint64_t msg, uint32_t status)
 {
@@ -1257,8 +1360,15 @@ static struct crypto_message_info inspect_crypto_message(
 {
     if(is_xts_message(msg_data))
     {
-        int key_idx = HANDLE_TO_IDX(msg_data[5]);
-        if(key_idx < 0 || !get_fake_key(key_idx, HANDLE_TO_GEN(msg_data[5]), key))
+        /* The P2 getter turns the synthetic P2 index 0xff into the key field
+         * the kernel sends for outer reads.  Map it to the active native
+         * debug package's derived XTS key so software emulation handles it. */
+        const uint32_t raw_handle = (uint32_t)msg_data[5];
+        int key_idx = HANDLE_TO_IDX(raw_handle);
+        int native_sentinel = raw_handle == 0xffu
+                           && get_fpkg_native_sentinel_key(0, key, &key_idx);
+        if(!native_sentinel
+        && (key_idx < 0 || !get_fake_key(key_idx, HANDLE_TO_GEN(raw_handle), key)))
         {
             METRIC_INC(fpkg_reject_xts_non_fake);
         }
@@ -1273,12 +1383,16 @@ static struct crypto_message_info inspect_crypto_message(
     }
     else if(is_hmac_message(msg_data))
     {
-        int key_idx = HANDLE_TO_IDX(msg_data[20]);
+        const uint32_t raw_handle = (uint32_t)msg_data[20];
+        int key_idx = HANDLE_TO_IDX(raw_handle);
+        int native_sentinel = raw_handle == 0xfeu
+                           && get_fpkg_native_sentinel_key(1, key, &key_idx);
         if(msg_data[1] > UINT64_MAX / 8 || msg_data[3] != msg_data[1] * 8)
         {
             METRIC_INC(fpkg_reject_hmac_bad_shape);
         }
-        else if(key_idx < 0 || !get_fake_key(key_idx, HANDLE_TO_GEN(msg_data[20]), key))
+        else if(!native_sentinel
+        && (key_idx < 0 || !get_fake_key(key_idx, HANDLE_TO_GEN(raw_handle), key)))
         {
             METRIC_INC(fpkg_reject_hmac_non_fake);
         }
@@ -1369,11 +1483,23 @@ static void klogk_crypto_fail(const char* why, const uint64_t msg_data[CRYPTO_ME
           __atomic_load_n(&shared_area.ready_mask, __ATOMIC_RELAXED));
 }
 
+static int is_issued_fake_handle(uint32_t handle)
+{
+    if(HANDLE_TO_IDX(handle) < 0)
+        return 0;
+    uint32_t seq = __atomic_load_n(&shared_area.fake_key_gens.seq, __ATOMIC_RELAXED);
+    if(!seq)
+        return 0;
+    if(seq < 0xffffu && HANDLE_TO_GEN(handle) > seq)
+        return 0;
+    return 1;
+}
+
 /* The handle is one of ours but its key is gone: the secure module never issued it and will reject it. */
 static int is_dead_fake_key_message(const uint64_t msg_data[CRYPTO_MESSAGE_DATA_QWORDS])
 {
-    return (is_xts_message(msg_data) && HANDLE_TO_IDX(msg_data[5]) >= 0)
-        || (is_hmac_message(msg_data) && HANDLE_TO_IDX(msg_data[20]) >= 0);
+    return (is_xts_message(msg_data) && is_issued_fake_handle((uint32_t)msg_data[5]))
+        || (is_hmac_message(msg_data) && is_issued_fake_handle((uint32_t)msg_data[20]));
 }
 #endif
 
@@ -1506,6 +1632,14 @@ exit:
             KLOGK(KLOGK_URGENT,
                   "P2 crypto #%u start=%lx total=%d emu=%d st=%d handled=%d m0=%lx k5=%lx k20=%lx",
                   (unsigned)s_crypto_diag_count, start, total, emulated,
+                  total_status, handled, diag_msg0, diag_k5, diag_k20);
+        }
+        if(s_fpkg_native_xts_handle && s_native_crypto_diag_count < 32)
+        {
+            s_native_crypto_diag_count++;
+            KLOGK(KLOGK_URGENT,
+                  "NATIVE crypto #%u start=%lx total=%d emu=%d st=%d handled=%d m0=%lx k5=%lx k20=%lx",
+                  s_native_crypto_diag_count, start, total, emulated,
                   total_status, handled, diag_msg0, diag_k5, diag_k20);
         }
     }
@@ -2193,7 +2327,10 @@ enum {
     FPKG_P2_IDX_CMAC_INDEX = 0xfe,
     /* "kms"+0x88 is the index bitmap (1 = free); qword 3 holds 0xc0..0xff and qword 4 starts at 0x100. */
     FPKG_P2_IDX_BITMAP_Q3 = 0x88 + 3 * 8,
-    FPKG_P2_IDX_RESERVED_ALL = 7,
+    /* Keyed FPKG indices 0x1c0..0x1ef are bits 0..47 of qword 7, four qwords above q3. */
+    FPKG_P2_IDX_KEYED_QWORD_OFFSET = 4,
+    FPKG_P2_IDX_KEYED_MASK = (1ull << 48) - 1,
+    FPKG_P2_IDX_RESERVED_ALL = 15,
     /* 14.22 0x8057f109/0x8057f154: r15 = [rbx+0x20] (pfs), handles at pfs+0x474/+0x478, outputs at [rbp-0x24] and rbx+0x3c. */
     FPKG_P2_IDX_CTX_PFS = 0x20,
     FPKG_P2_IDX_PFS_XTS_HANDLE = 0x474,
@@ -2214,6 +2351,7 @@ enum {
     FPKG_P2_IDX_FAIL_BUSY = 1 << 7,
     FPKG_P2_IDX_FAIL_FOREIGN = 1 << 8,
     FPKG_P2_IDX_FAIL_RELEASE = 1 << 9,
+    FPKG_P2_IDX_FAIL_KEYED = 1 << 10,
 };
 
 static void fpkg_p2_idx_fail(uint64_t failure)
@@ -2229,6 +2367,237 @@ static uint64_t fpkg_p2_idx_return(int cmac)
         return 0;
     return cmac ? (uint64_t)fpkg_pfs_get_cmac_return
                 : (uint64_t)fpkg_pfs_get_xts_return;
+}
+
+/*
+ * Native encrypted outer FPKG reads: A53 runs the plaintext/no-auth path and
+ * returns raw ciphertext.  Poison the ctx ICV pointer so l2p_read_decrypt_icv_outer's
+ * memcmp faults after its frame is live; the #GP handler repairs the pointer,
+ * records buf/tweak and tags l2p_read's return slot.  On the ret #GP the block
+ * is decrypted in place with the derived debug XTS key before the caller sees it.
+ */
+#define FPKG_OUTER_READ_TAG 0xdeb9c0ffee000000ull
+#define FPKG_OUTER_ICV_POISON 0xdeadb0f000000000ull
+#define FPKG_OUTER_TAG_SLOT_MASK 0xf0ull
+#define FPKG_OUTER_READ_SLOTS 4
+#define FPKG_OUTER_BLOCK_SIZE 0x10000
+
+static uint8_t s_fpkg_outer_bounce[FPKG_OUTER_BLOCK_SIZE] __attribute__((aligned(64)));
+static uint32_t s_fpkg_outer_fault_logs;
+static uint32_t s_fpkg_outer_decrypt_logs;
+
+static inline uint32_t fpkg_outer_read_slots(void)
+{
+    return SHARED_FPKG_OUTER_SLOTS;
+}
+
+static uint64_t fpkg_pfs_l2p_read_decrypt_outer(void)
+{
+    if(FWVER != 0x1422 && FWVER != 0x1423)
+        return 0;
+    /* fpkg_pfs_get_xts_return is 0x8057f119; l2p_read_decrypt_icv_outer 0x8057c000. */
+    return (uint64_t)fpkg_pfs_get_xts_return - 0x3119;
+}
+
+static void fpkg_outer_icv_disarm(uint64_t ctx)
+{
+    if(!__atomic_load_n(&shared_area.gp_probe.outer_armed, __ATOMIC_ACQUIRE))
+        return;
+    uint64_t old_ctx = __atomic_load_n(&shared_area.gp_probe.outer_ctx, __ATOMIC_ACQUIRE);
+    if(ctx && ctx != old_ctx)
+        return;
+    uint64_t real = __atomic_load_n(&shared_area.gp_probe.outer_icv_real, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&shared_area.gp_probe.outer_armed, 0, __ATOMIC_RELEASE);
+    if(old_ctx && is_kernel_pointer(real))
+        (void)copy_u64_to_kernel(old_ctx + 0x50, real);
+    __atomic_fetch_add(&shared_area.gp_probe.outer_disarms, 1, __ATOMIC_RELAXED);
+    KLOGK(KLOGK_URGENT, "P2 outer disarm ctx=%lx icv=%lx", old_ctx, real);
+}
+
+static void fpkg_outer_icv_arm(uint64_t ctx)
+{
+    if(!fpkg_pfs_l2p_read_decrypt_outer() || !is_kernel_pointer(ctx))
+        return;
+    if(__atomic_load_n(&shared_area.gp_probe.outer_armed, __ATOMIC_ACQUIRE))
+    {
+        if(__atomic_load_n(&shared_area.gp_probe.outer_ctx, __ATOMIC_ACQUIRE) == ctx)
+            return;
+        fpkg_outer_icv_disarm(0);
+    }
+    uint64_t real = 0;
+    if(kpeek64_checked(ctx + 0x50, &real) || !is_kernel_pointer(real))
+    {
+        KLOGK(KLOGK_URGENT, "P2 outer arm bad ctx=%lx icv=%lx", ctx, real);
+        return;
+    }
+    __atomic_store_n(&shared_area.gp_probe.outer_ctx, ctx, __ATOMIC_RELAXED);
+    __atomic_store_n(&shared_area.gp_probe.outer_icv_real, real, __ATOMIC_RELAXED);
+    __atomic_store_n(&shared_area.gp_probe.outer_armed, 1, __ATOMIC_RELEASE);
+    if(copy_u64_to_kernel(ctx + 0x50, FPKG_OUTER_ICV_POISON))
+    {
+        __atomic_store_n(&shared_area.gp_probe.outer_armed, 0, __ATOMIC_RELEASE);
+        KLOGK(KLOGK_URGENT, "P2 outer arm write failed ctx=%lx", ctx);
+        return;
+    }
+    __atomic_fetch_add(&shared_area.gp_probe.outer_arms, 1, __ATOMIC_RELAXED);
+    KLOGK(KLOGK_URGENT, "P2 outer arm ctx=%lx icv=%lx", ctx, real);
+}
+
+static int fpkg_outer_tag_slot(uint64_t tag, size_t* slot)
+{
+    if((tag & ~FPKG_OUTER_TAG_SLOT_MASK) != FPKG_OUTER_READ_TAG
+    || (tag & 0xfull))
+        return 0;
+    size_t idx = (size_t)((tag & FPKG_OUTER_TAG_SLOT_MASK) >> 4);
+    if(idx >= SHARED_FPKG_OUTER_SLOTS)
+        return 0;
+    *slot = idx;
+    return 1;
+}
+
+int try_handle_fpkg_outer_read_return(uint64_t* regs)
+{
+    uint64_t tag = 0;
+    uint64_t slot_addr = 0;
+    size_t idx = 0;
+    if(fpkg_outer_tag_slot(regs[RIP], &idx))
+    {
+        tag = regs[RIP];
+        slot_addr = regs[RSP] - 8;
+    }
+    else if(!kpeek64_checked(regs[RSP], &tag)
+         && fpkg_outer_tag_slot(tag, &idx))
+        slot_addr = regs[RSP];
+    else
+        return 0;
+
+    struct kstuff_fpkg_outer_slot* slot = &shared_area.gp_probe.outer_slots[idx];
+    if(__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) != 1)
+    {
+        KLOGK(KLOGK_URGENT, "P2 outer return stale slot=%lu tag=%lx", (unsigned long)idx, tag);
+        return 0;
+    }
+    uint32_t handle = slot->key_handle;
+    int key_idx = HANDLE_TO_IDX(handle);
+    uint8_t key[32];
+    int rc = -1;
+    if(key_idx >= 0 && get_fake_key(key_idx, HANDLE_TO_GEN(handle), key))
+        rc = pfs_outer_xts_decrypt(&s_crypto_request_cache,
+                                   slot->buf, key_idx + 1,
+                                   key, slot->tweak,
+                                   s_fpkg_outer_bounce);
+    regs[RSP] = slot_addr + 8;
+    regs[RIP] = slot->real_ret;
+    __atomic_fetch_add(&shared_area.gp_probe.outer_returns, 1, __ATOMIC_RELAXED);
+    if(rc)
+    {
+        __atomic_fetch_add(&shared_area.gp_probe.outer_fail, 1, __ATOMIC_RELAXED);
+        KLOGK(KLOGK_URGENT, "P2 outer decrypt FAIL buf=%lx tweak=%lx slot=%lu",
+              slot->buf, slot->tweak, (unsigned long)idx);
+        regs[RAX] = 5; // EIO, keep the caller's error path valid
+    }
+    else if(__atomic_fetch_add(&s_fpkg_outer_decrypt_logs, 1, __ATOMIC_RELAXED) < 8)
+    {
+        uint64_t head = 0;
+        uint64_t phys = 0, phys_end = 0;
+        if(virt2phys(slot->buf, &phys, &phys_end) && phys_end - phys >= 8)
+            memcpy(&head, DMEM + phys, 8);
+        KLOGK(KLOGK_URGENT, "P2 outer decrypt ok buf=%lx tweak=%lx b0=%lx slot=%lu",
+              slot->buf, slot->tweak, head, (unsigned long)idx);
+    }
+    __atomic_store_n(&slot->state, 0, __ATOMIC_RELEASE);
+    return 1;
+}
+
+int try_handle_fpkg_outer_read_fault(uint64_t* regs)
+{
+    int poison_reg = -1;
+    for(int i = 0; i <= R15; i++)
+        if((regs[i] & 0xffffffff00000000ull) == FPKG_OUTER_ICV_POISON)
+        {
+            poison_reg = i;
+            break;
+        }
+    if(poison_reg < 0)
+        return 0;
+    if(!__atomic_load_n(&shared_area.gp_probe.outer_armed, __ATOMIC_ACQUIRE))
+        return 0;
+    __atomic_fetch_add(&shared_area.gp_probe.outer_faults, 1, __ATOMIC_RELAXED);
+
+    const uint64_t poison = FPKG_OUTER_ICV_POISON;
+    const uint64_t real = __atomic_load_n(&shared_area.gp_probe.outer_icv_real, __ATOMIC_ACQUIRE);
+    /* Repair every poison-derived pointer register (RDI for memcmp, R14 for l2p_read). */
+    uint64_t first_valid = 0;
+    for(int i = 0; i <= R15; i++)
+        if((regs[i] & 0xffffffff00000000ull) == FPKG_OUTER_ICV_POISON)
+        {
+            uint64_t valid = real + (regs[i] - poison);
+            regs[i] = valid;
+            if(!first_valid)
+                first_valid = valid;
+        }
+
+    const uint64_t l2p = fpkg_pfs_l2p_read_decrypt_outer();
+    const uint64_t memcmp_rbp = regs[RBP];
+    uint64_t into_l2p = 0, l2p_rbp = 0, real_ret = 0;
+    int shape_ok = l2p
+        && !kpeek64_checked(memcmp_rbp + 8, &into_l2p)
+        && into_l2p == l2p + 0x6a
+        && !kpeek64_checked(memcmp_rbp, &l2p_rbp)
+        && is_kernel_pointer(l2p_rbp)
+        && !kpeek64_checked(l2p_rbp + 8, &real_ret)
+        && is_kernel_pointer(real_ret)
+        && regs[R15] == __atomic_load_n(&shared_area.gp_probe.outer_ctx, __ATOMIC_ACQUIRE);
+    if(!shape_ok)
+    {
+        KLOGK(KLOGK_URGENT, "P2 outer fault unexpected rip=%lx rdi=%lx r14=%lx r15=%lx valid=%lx",
+              regs[RIP], regs[RDI], regs[R14], regs[R15], first_valid);
+        return 1;
+    }
+
+    size_t idx = fpkg_outer_read_slots();
+    for(size_t i = 0; i < fpkg_outer_read_slots(); i++)
+    {
+        uint32_t expected = 0;
+        if(__atomic_compare_exchange_n(&shared_area.gp_probe.outer_slots[i].state,
+                                       &expected, 1u, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        {
+            idx = i;
+            break;
+        }
+    }
+    if(idx >= fpkg_outer_read_slots())
+    {
+        KLOGK(KLOGK_URGENT, "P2 outer no slot buf=%lx tweak=%lx", regs[RBX], regs[R12]);
+        return 1;
+    }
+    struct kstuff_fpkg_outer_slot* slot = &shared_area.gp_probe.outer_slots[idx];
+    slot->buf = regs[RBX];
+    slot->tweak = regs[R12];
+    slot->real_ret = real_ret;
+    uint32_t handle = (uint32_t)__atomic_load_n(&shared_area.gp_probe.native_xts_handle, __ATOMIC_ACQUIRE);
+    int key_idx = HANDLE_TO_IDX(handle);
+    uint8_t key_check[32];
+    if(key_idx < 0 || !get_fake_key(key_idx, HANDLE_TO_GEN(handle), key_check))
+    {
+        KLOGK(KLOGK_URGENT, "P2 outer no native key handle=0x%x", handle);
+        __atomic_store_n(&slot->state, 0, __ATOMIC_RELEASE);
+        return 1;
+    }
+    slot->key_handle = handle;
+    uint64_t tag = FPKG_OUTER_READ_TAG | ((uint64_t)idx << 4);
+    if(copy_u64_to_kernel(l2p_rbp + 8, tag))
+    {
+        KLOGK(KLOGK_URGENT, "P2 outer tag write failed slot=%lu", (unsigned long)idx);
+        __atomic_store_n(&slot->state, 0, __ATOMIC_RELEASE);
+        return 1;
+    }
+    __atomic_fetch_add(&shared_area.gp_probe.outer_ok, 1, __ATOMIC_RELAXED);
+    if(__atomic_fetch_add(&s_fpkg_outer_fault_logs, 1, __ATOMIC_RELAXED) < 8)
+        KLOGK(KLOGK_URGENT, "P2 outer fault buf=%lx tweak=%lx icv=%lx slot=%lu",
+              regs[RBX], regs[R12], first_valid, (unsigned long)idx);
+    return 1;
 }
 
 /* Caches the DMEM offsets of the "kms" word and bitmap; the bitmap offset doubles as the ready flag. */
@@ -2264,13 +2633,11 @@ enum {
     FPKG_P2_IDX_DONE_XTS = 1 << 2,
     FPKG_P2_IDX_DONE_CMAC = 1 << 3,
     FPKG_P2_IDX_DONE = FPKG_P2_IDX_DONE_XTS | FPKG_P2_IDX_DONE_CMAC,
-    /* Parked kms waiters' flags were stripped from the free word and must be reattached on the last getter. */
-    FPKG_P2_IDX_PARKED = 1 << 4,
     /* Cleanup mutex was pre-armed during nmount (for failed mountppfs unwind); normal nmount exit without hitting cleanup is not an error. */
     FPKG_P2_CLEANUP_MOUNT = 1 << 5,
     /* Cleanup handshake already succeeded in this syscall (e.g. failed mountppfs unwind ran before ClearKey). */
     FPKG_P2_CLEANUP_DONE = 1 << 6,
-    FPKG_P2_SCOPE_ALL = FPKG_P2_LOCKS | FPKG_P2_IDX_DONE | FPKG_P2_IDX_PARKED
+    FPKG_P2_SCOPE_ALL = FPKG_P2_LOCKS | FPKG_P2_IDX_DONE
                       | FPKG_P2_CLEANUP_MOUNT | FPKG_P2_CLEANUP_DONE,
     /* sx waiter flags (shared 0x2, exclusive 0x4) a sleeper ORs into the owner word it gave up on. */
     FPKG_P2_SX_WAITERS = 0x6,
@@ -2382,8 +2749,10 @@ static void fpkg_p2_restore_sx(uint64_t pa, uint64_t poison, int flagged_only)
  * later getter is about to wake sleepers the FPKG word carried across the first getter.
  */
 static uint64_t fpkg_p2_open_kms(uint64_t pa, int keep_waiters,
-                                 uint64_t add_waiters)
+                                 uint64_t add_waiters, int* opened)
 {
+    if(opened)
+        *opened = 0;
     if(!pa)
         return 0;
     uint64_t* word = (uint64_t*)__builtin_assume_aligned(DMEM + pa, 8);
@@ -2395,6 +2764,8 @@ static uint64_t fpkg_p2_open_kms(uint64_t pa, int keep_waiters,
         if(__atomic_compare_exchange_n(word, &old, next, 0,
                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
         {
+            if(opened)
+                *opened = 1;
             if(keep_waiters && (add_waiters || waiters))
             {
                 __atomic_fetch_add(&shared_area.gp_probe.heals, 1,
@@ -2470,13 +2841,15 @@ static void fpkg_p2_reserve_indices(void)
     uint64_t* q3 = (uint64_t*)(DMEM
         + __atomic_load_n(&shared_area.gp_probe.idx_bitmap_pa,
                           __ATOMIC_ACQUIRE));
-    uint64_t* const qwords[3] = { q3, q3, q3 + 1 };
-    const uint64_t masks[3] = { 1ull << 62, 1ull << 63, 1ull };
+    uint64_t* const qwords[4] = { q3, q3, q3 + 1, q3 + FPKG_P2_IDX_KEYED_QWORD_OFFSET };
+    const uint64_t masks[4] = { 1ull << 62, 1ull << 63, 1ull, FPKG_P2_IDX_KEYED_MASK };
     // Plain reads suffice to see that nothing has to be taken back.
     if(__atomic_load_n(&shared_area.gp_probe.idx_reserved, __ATOMIC_ACQUIRE)
                                               == FPKG_P2_IDX_RESERVED_ALL
     && !(__atomic_load_n(q3, __ATOMIC_ACQUIRE) & (masks[0] | masks[1]))
-    && !(__atomic_load_n(q3 + 1, __ATOMIC_ACQUIRE) & masks[2]))
+    && !(__atomic_load_n(q3 + 1, __ATOMIC_ACQUIRE) & masks[2])
+    && !(__atomic_load_n(q3 + FPKG_P2_IDX_KEYED_QWORD_OFFSET,
+                         __ATOMIC_ACQUIRE) & masks[3]))
         return;
     // Accept a free or poisoned word with any waiter flag set; keep those flags across the HELD window.
     uint64_t prev = __atomic_load_n(word, __ATOMIC_ACQUIRE);
@@ -2496,7 +2869,7 @@ static void fpkg_p2_reserve_indices(void)
     uint64_t reserved = __atomic_load_n(&shared_area.gp_probe.idx_reserved,
                                         __ATOMIC_ACQUIRE);
     uint64_t failure = 0;
-    for(int i = 0; i < 3; i++)
+    for(int i = 0; i < 4; i++)
     {
         uint64_t bit = 1ull << i;
         if(__atomic_load_n(qwords[i], __ATOMIC_ACQUIRE) & masks[i])
@@ -2511,7 +2884,8 @@ static void fpkg_p2_reserve_indices(void)
             reserved |= bit;
         }
         else if(!(reserved & bit))
-            failure |= FPKG_P2_IDX_FAIL_FOREIGN;
+            failure |= i == 3 ? FPKG_P2_IDX_FAIL_KEYED
+                              : FPKG_P2_IDX_FAIL_FOREIGN;
     }
     __atomic_store_n(&shared_area.gp_probe.idx_reserved, reserved,
                      __ATOMIC_RELEASE);
@@ -2545,6 +2919,22 @@ static void fpkg_p2_reserve_indices(void)
     }
     if(failure)
         fpkg_p2_idx_fail(failure);
+}
+
+/* Ensure the keyed index range is out of the native bitmap and still clear. */
+int fpkg_p2_keyed_indices_ready(void)
+{
+    if(!fpkg_p2_idx_cache_pa())
+        return 0;
+    fpkg_p2_reserve_indices();
+    if((__atomic_load_n(&shared_area.gp_probe.idx_reserved, __ATOMIC_ACQUIRE) &
+        (1ull << 3)) == 0)
+        return 0;
+    uint64_t* q = (uint64_t*)(DMEM
+        + __atomic_load_n(&shared_area.gp_probe.idx_bitmap_pa,
+                          __ATOMIC_ACQUIRE));
+    return !(__atomic_load_n(q + FPKG_P2_IDX_KEYED_QWORD_OFFSET,
+                             __ATOMIC_ACQUIRE) & FPKG_P2_IDX_KEYED_MASK);
 }
 
 static struct kstuff_fpkg_scope* fpkg_p2_current_scope(void)
@@ -2583,7 +2973,6 @@ static int fpkg_p2_arm(struct kstuff_fpkg_scope* scope, uint64_t locks)
     if(locks & FPKG_P2_LOCK_IDX)
         fpkg_p2_reserve_indices();
     __atomic_fetch_and(&scope->p2_armed, ~((uint64_t)FPKG_P2_IDX_DONE
-                                           | FPKG_P2_IDX_PARKED
                                            | FPKG_P2_CLEANUP_MOUNT
                                            | FPKG_P2_CLEANUP_DONE),
                        __ATOMIC_ACQ_REL);
@@ -2598,12 +2987,15 @@ static int fpkg_p2_arm(struct kstuff_fpkg_scope* scope, uint64_t locks)
     {
         __atomic_fetch_add(&shared_area.gp_probe.arm_calls, 1,
                            __ATOMIC_RELAXED);
-        // Closing one game issues ~70 unscoped unmounts; only those that reach ClearKey are worth a line.
+        // Closing one game issues ~70 unscoped unmounts; count them instead of spamming klog.
         if(!fpkg_p2_scope_is_temp(scope))
             KLOGK(KLOGK_ROUTINE, "P2 arm locks=0x%lx td=%lx sbl=%lu kms=%lu", added,
                   __atomic_load_n(&scope->td, __ATOMIC_RELAXED),
                   __atomic_load_n(&shared_area.gp_probe.armed, __ATOMIC_RELAXED),
                   __atomic_load_n(&shared_area.gp_probe.idx_armed, __ATOMIC_RELAXED));
+        else
+            __atomic_fetch_add(&shared_area.gp_probe.temp_unmount_arms, 1,
+                               __ATOMIC_RELAXED);
     }
     fpkg_p2_rearm();
     return 1;
@@ -2612,8 +3004,7 @@ static int fpkg_p2_arm(struct kstuff_fpkg_scope* scope, uint64_t locks)
 /* Drops the scope's share of each lock in `mask`; idempotent, so the exit hook, ClearKey and scope leave can all call it. */
 static void fpkg_p2_disarm_scope(struct kstuff_fpkg_scope* scope, uint64_t mask)
 {
-    uint64_t clear = mask | ((mask & FPKG_P2_LOCK_IDX) ? FPKG_P2_IDX_PARKED : 0);
-    uint64_t old = __atomic_fetch_and(&scope->p2_armed, ~clear,
+    uint64_t old = __atomic_fetch_and(&scope->p2_armed, ~mask,
                                       __ATOMIC_ACQ_REL);
     uint64_t dropped = old & mask & FPKG_P2_LOCKS;
     if(!dropped)
@@ -2632,13 +3023,22 @@ static void fpkg_p2_disarm_scope(struct kstuff_fpkg_scope* scope, uint64_t mask)
         if(!__atomic_sub_fetch(&shared_area.gp_probe.idx_armed, 1,
                                __ATOMIC_ACQ_REL))
         {
-            // An abort before any getter heals poison|waiters to free|waiters, so a parked
-            // foreign acquirer stays linked to the next native owner's unlock. If a getter already
-            // stripped the waiter bit, PARKED reattaches it on abort.
+            // An abort before any getter heals poison|waiters to free|waiters. If an earlier
+            // getter stripped waiter bits into the global idx_parked_waiters mask, reattach
+            // them here so no parked acquirer is stranded even across overlapping mounts.
             fpkg_p2_restore_sx(pa, KSTUFF_IDX_LOCK_POISON, 0);
-            if((old & FPKG_P2_IDX_PARKED) && pa)
-                __atomic_fetch_or((uint64_t*)__builtin_assume_aligned(DMEM + pa, 8), 0x4ull,
-                                  __ATOMIC_SEQ_CST);
+            uint64_t parked = __atomic_exchange_n(
+                &shared_area.gp_probe.idx_parked_waiters, 0, __ATOMIC_ACQ_REL);
+            if(parked && pa)
+            {
+                __atomic_fetch_or(
+                    (uint64_t*)__builtin_assume_aligned(DMEM + pa, 8),
+                    parked, __ATOMIC_SEQ_CST);
+                __atomic_fetch_add(&shared_area.gp_probe.idx_parked_reattach,
+                                   1, __ATOMIC_RELAXED);
+                KLOGK(KLOGK_URGENT, "P2 idx parked-reattach waiters=0x%lx",
+                      parked);
+            }
         }
     }
 }
@@ -2689,6 +3089,8 @@ enum {
 
 static void fpkg_p2_cleanup_fail(uint64_t failure)
 {
+    __atomic_fetch_add(&shared_area.gp_probe.cleanup_arm_errors, 1,
+                       __ATOMIC_RELAXED);
     __atomic_store_n(&shared_area.gp_probe.cleanup_last_failure, failure,
                      __ATOMIC_RELEASE);
     KLOGK(KLOGK_URGENT, "P2 cleanup fail 0x%lx", failure);
@@ -2705,12 +3107,20 @@ static uint64_t fpkg_p2_cleanup_mtx_return(void)
     return (uint64_t)fpkg_pfs_cleanup_keys + FPKG_P2_CLEANUP_MTX_RETURN_DELTA;
 }
 
-static int fpkg_p2_ctx_has_synthetic_indices(uint64_t ctx)
+/* The synthetic XTS index held by ctx, or 0 if the ctx is not kstuff's. */
+static uint32_t fpkg_p2_ctx_synthetic_index(uint64_t ctx)
 {
     uint32_t xts, cmac;
-    return !copy_u32_from_kernel(&xts, ctx + FPKG_P2_CTX_XTS_INDEX)
-        && !copy_u32_from_kernel(&cmac, ctx + FPKG_P2_IDX_CTX_CMAC_OUT)
-        && xts == FPKG_P2_IDX_XTS_INDEX && cmac == FPKG_P2_IDX_CMAC_INDEX;
+    if(copy_u32_from_kernel(&xts, ctx + FPKG_P2_CTX_XTS_INDEX)
+    || copy_u32_from_kernel(&cmac, ctx + FPKG_P2_IDX_CTX_CMAC_OUT)
+    || cmac != FPKG_P2_IDX_CMAC_INDEX)
+        return 0;
+    if(xts == FPKG_P2_IDX_XTS_INDEX)
+        return xts;
+    if(xts >= FPKG_KEYTAB_FIRST_ID && xts <= FPKG_KEYTAB_LAST_ID &&
+       !(xts & 1))
+        return xts;
+    return 0;
 }
 
 static int fpkg_p2_pair_synthetic_or_fake(uint32_t xts_handle,
@@ -2734,6 +3144,36 @@ static int fpkg_p2_poison_cleanup_mtx(uint64_t pa, uint64_t poison)
 }
 
 /*
+ * Acquires a reader reference on scope->p2_cleanup_pa while armed and not
+ * disarming. Disarm waits until all readers exit before restoring ctx->mtx
+ * and clearing the slot, eliminating cross-CPU write-after-disarm races.
+ */
+static uint64_t fpkg_p2_cleanup_acquire_pa(struct kstuff_fpkg_scope* scope)
+{
+    uint64_t raw = __atomic_load_n(&scope->p2_cleanup_pa, __ATOMIC_ACQUIRE);
+    while(raw && !(raw & FPKG_P2_CLEANUP_PA_DISARMING))
+    {
+        if((raw & FPKG_P2_CLEANUP_PA_REF_MASK) == FPKG_P2_CLEANUP_PA_REF_MASK)
+            return 0;
+        uint64_t next = raw + FPKG_P2_CLEANUP_PA_REF_ONE;
+        if(__atomic_compare_exchange_n(&scope->p2_cleanup_pa, &raw, next, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return raw & FPKG_P2_CLEANUP_PA_MASK;
+    }
+    return 0;
+}
+
+static void fpkg_p2_cleanup_release_pa(struct kstuff_fpkg_scope* scope)
+{
+    uint64_t prev = __atomic_fetch_sub(&scope->p2_cleanup_pa,
+                                       FPKG_P2_CLEANUP_PA_REF_ONE,
+                                       __ATOMIC_ACQ_REL);
+    if(prev & FPKG_P2_CLEANUP_PA_DISARMING)
+        __atomic_fetch_add(&shared_area.gp_probe.cleanup_rearm_race, 1,
+                           __ATOMIC_RELAXED);
+}
+
+/*
  * Restores a poisoned ctx->mtx owner word back to MTX_UNOWNED (4), masking out
  * FreeBSD mutex flag bits (MTX_RECURSED/MTX_CONTESTED in bits 0..2) so a
  * contested poison word (0xdeb1...02) is never left stuck in the mutex.
@@ -2748,7 +3188,17 @@ static int fpkg_p2_restore_cleanup_mtx(uint64_t pa, uint64_t poison)
     {
         if(__atomic_compare_exchange_n(word, &old, FPKG_P2_MTX_UNOWNED, 0,
                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        {
+            if(old & 0x7ull)
+            {
+                __atomic_fetch_add(
+                    &shared_area.gp_probe.cleanup_contested_restores,
+                    1, __ATOMIC_RELAXED);
+                KLOGK(KLOGK_URGENT,
+                      "P2 cleanup contested word=0x%lx pa=0x%lx", old, pa);
+            }
             return 1;
+        }
     }
     return 0;
 }
@@ -2761,20 +3211,16 @@ static void fpkg_p2_rearm_cleanup(void)
     for(size_t i = 0; i < SHARED_FPKG_SCOPE_SLOTS; i++)
     {
         struct kstuff_fpkg_scope* scope = &shared_area.fpkg_scopes[i];
-        uint64_t pa = __atomic_load_n(&scope->p2_cleanup_pa, __ATOMIC_ACQUIRE);
+        uint64_t pa = fpkg_p2_cleanup_acquire_pa(scope);
         if(!pa)
             continue;
         uint64_t restored = __atomic_load_n(&scope->p2_cleanup_restore_tsc,
                                             __ATOMIC_RELAXED);
-        if(restored && (now <= restored || now - restored < FPKG_P2_RESTORE_COOLDOWN))
-            continue;
-        if(__atomic_load_n(&scope->p2_cleanup_pa, __ATOMIC_ACQUIRE) != pa)
-            continue;
-        const uint64_t poison = fpkg_p2_cleanup_poison(i);
-        // If the scope disarmed concurrently after we loaded pa, undo our stray poison immediately.
-        if(fpkg_p2_poison_cleanup_mtx(pa, poison)
-        && __atomic_load_n(&scope->p2_cleanup_pa, __ATOMIC_ACQUIRE) != pa)
-            fpkg_p2_restore_cleanup_mtx(pa, poison);
+        if((!restored || (now > restored && now - restored >= FPKG_P2_RESTORE_COOLDOWN))
+        && !(__atomic_load_n(&scope->p2_cleanup_pa, __ATOMIC_ACQUIRE)
+             & FPKG_P2_CLEANUP_PA_DISARMING))
+            (void)fpkg_p2_poison_cleanup_mtx(pa, fpkg_p2_cleanup_poison(i));
+        fpkg_p2_cleanup_release_pa(scope);
     }
 }
 
@@ -2785,14 +3231,39 @@ static int fpkg_p2_disarm_cleanup_slot(struct kstuff_fpkg_scope* scope)
     const size_t slot_idx = (size_t)(scope - shared_area.fpkg_scopes);
     if(slot_idx >= SHARED_FPKG_SCOPE_SLOTS)
         return 0;
-    uint64_t pa = __atomic_exchange_n(&scope->p2_cleanup_pa, 0, __ATOMIC_ACQ_REL);
-    if(!pa)
-        return 0;
-    fpkg_p2_restore_cleanup_mtx(pa, fpkg_p2_cleanup_poison(slot_idx));
-    __atomic_store_n(&scope->p2_cleanup_ctx, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&scope->p2_cleanup_restore_tsc, 0, __ATOMIC_RELEASE);
-    __atomic_fetch_sub(&shared_area.gp_probe.cleanup_armed, 1, __ATOMIC_ACQ_REL);
-    return 1;
+    uint64_t raw = __atomic_load_n(&scope->p2_cleanup_pa, __ATOMIC_ACQUIRE);
+    for(;;)
+    {
+        const uint64_t pa = raw & FPKG_P2_CLEANUP_PA_MASK;
+        if(!pa)
+            return 0;
+        if(raw & FPKG_P2_CLEANUP_PA_DISARMING)
+        {
+            uint64_t cur = raw;
+            while((cur & FPKG_P2_CLEANUP_PA_MASK) == pa
+               && (cur & FPKG_P2_CLEANUP_PA_DISARMING))
+            {
+                __asm__ volatile("pause");
+                cur = __atomic_load_n(&scope->p2_cleanup_pa, __ATOMIC_ACQUIRE);
+            }
+            return 0;
+        }
+        if(__atomic_compare_exchange_n(&scope->p2_cleanup_pa, &raw,
+                                       raw | FPKG_P2_CLEANUP_PA_DISARMING, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        {
+            while(__atomic_load_n(&scope->p2_cleanup_pa, __ATOMIC_ACQUIRE)
+                  & FPKG_P2_CLEANUP_PA_REF_MASK)
+                __asm__ volatile("pause");
+            fpkg_p2_restore_cleanup_mtx(pa, fpkg_p2_cleanup_poison(slot_idx));
+            __atomic_store_n(&scope->p2_cleanup_ctx, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&scope->p2_cleanup_restore_tsc, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&scope->p2_cleanup_pa, 0, __ATOMIC_RELEASE);
+            __atomic_fetch_sub(&shared_area.gp_probe.cleanup_armed, 1,
+                               __ATOMIC_ACQ_REL);
+            return 1;
+        }
+    }
 }
 
 static uint64_t fpkg_p2_arm_cleanup_ctx(struct kstuff_fpkg_scope* scope,
@@ -2807,13 +3278,17 @@ static uint64_t fpkg_p2_arm_cleanup_ctx(struct kstuff_fpkg_scope* scope,
         return FPKG_P2_CLEANUP_FAIL_LAYOUT;
     if(!is_kernel_pointer(ctx))
         return FPKG_P2_CLEANUP_FAIL_CTX;
-    if(!from_mount && !fpkg_p2_ctx_has_synthetic_indices(ctx))
+    if(!from_mount && !fpkg_p2_ctx_synthetic_index(ctx))
         return FPKG_P2_CLEANUP_FAIL_CTX;
     uint64_t pa, limit;
-    if(!virt2phys(ctx + FPKG_P2_CTX_MTX_WORD, &pa, &limit) || limit - pa < 8)
+    if(!virt2phys(ctx + FPKG_P2_CTX_MTX_WORD, &pa, &limit) || limit - pa < 8
+    || (pa & ~FPKG_P2_CLEANUP_PA_MASK))
         return FPKG_P2_CLEANUP_FAIL_PA;
     const uint64_t poison = fpkg_p2_cleanup_poison(slot_idx);
-    uint64_t existing = __atomic_load_n(&scope->p2_cleanup_pa, __ATOMIC_ACQUIRE);
+    uint64_t raw = __atomic_load_n(&scope->p2_cleanup_pa, __ATOMIC_ACQUIRE);
+    if(raw & FPKG_P2_CLEANUP_PA_DISARMING)
+        return FPKG_P2_CLEANUP_FAIL_BUSY;
+    uint64_t existing = raw & FPKG_P2_CLEANUP_PA_MASK;
     if(existing == pa)
     {
         if(!from_mount)
@@ -2823,7 +3298,14 @@ static uint64_t fpkg_p2_arm_cleanup_ctx(struct kstuff_fpkg_scope* scope,
             __atomic_fetch_add(&shared_area.gp_probe.cleanup_planted, 1,
                                __ATOMIC_RELAXED);
         }
-        (void)fpkg_p2_poison_cleanup_mtx(pa, poison);
+        uint64_t held_pa = fpkg_p2_cleanup_acquire_pa(scope);
+        if(held_pa == pa)
+        {
+            if(!(__atomic_load_n(&scope->p2_cleanup_pa, __ATOMIC_ACQUIRE)
+                 & FPKG_P2_CLEANUP_PA_DISARMING))
+                (void)fpkg_p2_poison_cleanup_mtx(held_pa, poison);
+            fpkg_p2_cleanup_release_pa(scope);
+        }
         return 0;
     }
     if(existing)
@@ -2845,7 +3327,15 @@ static uint64_t fpkg_p2_arm_cleanup_ctx(struct kstuff_fpkg_scope* scope,
         return FPKG_P2_CLEANUP_FAIL_BUSY;
     }
     // If ctx->mtx is momentarily held (e.g. by the ScePfs worker), keep the slot armed so fpkg_p2_rearm() poisons it once unlocked.
-    int poisoned = fpkg_p2_poison_cleanup_mtx(pa, poison);
+    int poisoned = 0;
+    uint64_t held_pa = fpkg_p2_cleanup_acquire_pa(scope);
+    if(held_pa == pa)
+    {
+        if(!(__atomic_load_n(&scope->p2_cleanup_pa, __ATOMIC_ACQUIRE)
+             & FPKG_P2_CLEANUP_PA_DISARMING))
+            poisoned = fpkg_p2_poison_cleanup_mtx(held_pa, poison);
+        fpkg_p2_cleanup_release_pa(scope);
+    }
     (void)poisoned;
     if(!from_mount)
     {
@@ -2898,7 +3388,7 @@ int fpkg_p2_handle_cleanup_gp(uint64_t* regs, int reg)
         return 0;
     struct kstuff_fpkg_scope* scope = &shared_area.fpkg_scopes[slot_idx];
     const uint64_t poison = fpkg_p2_cleanup_poison(slot_idx);
-    uint64_t pa = __atomic_load_n(&scope->p2_cleanup_pa, __ATOMIC_ACQUIRE);
+    uint64_t pa = fpkg_p2_cleanup_acquire_pa(scope);
     // A second fault of the same acquisition (another register still held the poison) finds the state already consumed.
     if(pa)
     {
@@ -2911,12 +3401,14 @@ int fpkg_p2_handle_cleanup_gp(uint64_t* regs, int reg)
             uint64_t ctx = __atomic_load_n(&scope->p2_cleanup_ctx,
                                            __ATOMIC_ACQUIRE);
             // The CMAC store is cosmetic; XTS == -1 is what lets the worker exit and wake cleanup.
-            if(!fpkg_p2_ctx_has_synthetic_indices(ctx)
+            if(!fpkg_p2_ctx_synthetic_index(ctx)
             || copy_u32_to_kernel(ctx + FPKG_P2_IDX_CTX_CMAC_OUT, UINT32_MAX)
             || copy_u32_to_kernel(ctx + FPKG_P2_CTX_XTS_INDEX, UINT32_MAX))
                 failure = FPKG_P2_CLEANUP_FAIL_INDICES;
             else
             {
+                fpkg_keyed_quiesce(ctx, td);
+                fpkg_outer_icv_disarm(ctx);
                 if(__atomic_load_n(&scope->p2_armed, __ATOMIC_ACQUIRE)
                    & FPKG_P2_CLEANUP_MOUNT)
                     __atomic_fetch_add(&shared_area.gp_probe.cleanup_planted, 1,
@@ -2931,16 +3423,26 @@ int fpkg_p2_handle_cleanup_gp(uint64_t* regs, int reg)
             }
             if(failure)
                 fpkg_p2_cleanup_fail(failure);
-            if(!fpkg_p2_disarm_cleanup_slot(scope))
-                fpkg_p2_restore_cleanup_mtx(pa, poison);
+            // Release reader ref before disarming so disarm's drain loop cannot self-wait.
+            fpkg_p2_cleanup_release_pa(scope);
+            (void)fpkg_p2_disarm_cleanup_slot(scope);
         }
         else
         {
             // Foreign thread (e.g. ScePfs worker) or non-cleanup lock inside mountppfs:
             // let it acquire ctx->mtx cleanly and keep the slot armed for fpkg_p2_rearm().
+            uint64_t hits = __atomic_fetch_add(
+                &shared_area.gp_probe.cleanup_foreign_hits, 1, __ATOMIC_RELAXED);
+            (void)hits;
+            if(hits < 8)
+                KLOGK(KLOGK_URGENT,
+                      "P2 cleanup foreign td=%lx owner=%lx slot=%lu ctx=%lx",
+                      td, owner_td, (unsigned long)slot_idx,
+                      __atomic_load_n(&scope->p2_cleanup_ctx, __ATOMIC_ACQUIRE));
             __atomic_store_n(&scope->p2_cleanup_restore_tsc, uelf_rdtsc(),
                              __ATOMIC_RELEASE);
             fpkg_p2_restore_cleanup_mtx(pa, poison);
+            fpkg_p2_cleanup_release_pa(scope);
         }
     }
     // Same as the sx probes: the owner-state read now sees our running thread and the re-read sees the free word.
@@ -2971,8 +3473,11 @@ static void fpkg_p2_finish_syscall(struct kstuff_fpkg_scope* scope)
     if(!scope)
         return;
     fpkg_p2_release_scope(scope);
+    const uint64_t td = __atomic_load_n(&scope->td, __ATOMIC_ACQUIRE);
+    if(td)
+        fpkg_keyed_finish_syscall(td);
     if(fpkg_p2_scope_is_temp(scope))
-        (void)leave_fpkg_scope(__atomic_load_n(&scope->td, __ATOMIC_ACQUIRE),
+        (void)leave_fpkg_scope(td,
                                __atomic_load_n(&scope->state, __ATOMIC_ACQUIRE) & FPKG_SCOPE_KIND_MASK);
 }
 
@@ -2984,6 +3489,9 @@ void fpkg_p2_syscall_exit(uint64_t flags)
         KLOGK(KLOGK_ROUTINE, "P2 exit flags=0x%lx", flags);
     if(flags & SYSCALL_EXIT_FPKG_P2_DISARM)
         fpkg_p2_finish_syscall(scope);
+    uint64_t td;
+    if(!copy_current_thread_from_pcpu_cached(&td))
+        fpkg_keyed_finish_syscall(td);
     if(flags & SYSCALL_EXIT_FPKG_P2_RESERVE)
         fpkg_p2_reserve_indices();
 }
@@ -3159,20 +3667,31 @@ int fpkg_p2_handle_idx_lock_gp(uint64_t* regs, int reg)
             struct kstuff_fpkg_scope* scope = fpkg_p2_scope_slot(td);
             if(!last)
             {
-                // Keep parked kms waiters asleep past the first getter: strip their flag now and
-                // reattach it on the last getter, once both getter poisons have been serviced.
-                if(fpkg_p2_open_kms(pa, 0, 0) && scope)
-                    __atomic_fetch_or(&scope->p2_armed, FPKG_P2_IDX_PARKED,
-                                      __ATOMIC_ACQ_REL);
+                // Keep parked kms waiters asleep past the first getter: save their
+                // exact flag bits globally so overlapping mounts or aborts cannot drop them.
+                int opened = 0;
+                uint64_t waiters = fpkg_p2_open_kms(pa, 0, 0, &opened);
+                if(waiters)
+                    __atomic_fetch_or(&shared_area.gp_probe.idx_parked_waiters,
+                                      waiters, __ATOMIC_ACQ_REL);
             }
             else
             {
-                uint64_t parked = scope ? (__atomic_fetch_and(&scope->p2_armed,
-                                                              ~(uint64_t)FPKG_P2_IDX_PARKED,
-                                                              __ATOMIC_ACQ_REL)
-                                           & FPKG_P2_IDX_PARKED)
-                                        : 0;
-                fpkg_p2_open_kms(pa, 1, parked ? 0x4 : 0);
+                uint64_t parked = __atomic_exchange_n(
+                    &shared_area.gp_probe.idx_parked_waiters, 0,
+                    __ATOMIC_ACQ_REL);
+                int opened = 0;
+                (void)fpkg_p2_open_kms(pa, 1, parked, &opened);
+                if(parked && !opened && pa)
+                {
+                    __atomic_fetch_or(
+                        (uint64_t*)__builtin_assume_aligned(DMEM + pa, 8),
+                        parked, __ATOMIC_SEQ_CST);
+                    __atomic_fetch_add(&shared_area.gp_probe.idx_parked_reattach,
+                                       1, __ATOMIC_RELAXED);
+                    KLOGK(KLOGK_URGENT,
+                          "P2 idx parked-reattach waiters=0x%lx", parked);
+                }
                 if(scope)
                     fpkg_p2_disarm_scope(scope, FPKG_P2_LOCK_IDX);
             }
@@ -3273,6 +3792,7 @@ static uint64_t fpkg_p2_emulate_verify_image(uint64_t* regs)
                 sizeof(fpkg_plaintext_seed_marker));
     uint32_t xts_handle = FPKG_PFS_PLAINTEXT_XTS_HANDLE;
     uint32_t cmac_handle = FPKG_PFS_PLAINTEXT_CMAC_HANDLE;
+    struct kstuff_fpkg_keyed_slot* keyed_slot = NULL;
     int fake_xts = -1;
     int fake_cmac = -1;
     if(!is_plaintext)
@@ -3293,27 +3813,51 @@ static uint64_t fpkg_p2_emulate_verify_image(uint64_t* regs)
         char cid_text[49] = {0};
         memcpy(cid_text, content_id, content_len < 48 ? content_len : 48);
         uint8_t ek[32], sk[32];
-        if(!pfs_derive_native_keys(content_id, staging->superblock + 0x370,
-                                   ek, sk))
+        if(!pfs_derive_native_keys_verify(content_id,
+                                          staging->superblock + 0x370,
+                                          staging->verifier, ek, sk))
         {
-            KLOGK(KLOGK_URGENT, "P2 native key derive failed cid=%s", cid_text);
+            KLOGK(KLOGK_URGENT,
+                  "P2 native key derive/verifier failed cid=%s", cid_text);
             return FPKG_P2_FAIL_NATIVE_KEY;
         }
-        uint16_t gen = fpkg_next_handle_generation();
-        fake_xts = register_fake_key(ek, gen);
-        if(fake_xts < 0)
-            return FPKG_P2_FAIL_NATIVE_KEY;
-        fake_cmac = register_fake_key(sk, gen);
-        if(fake_cmac < 0)
+        if(fpkg_keyed_supported())
         {
-            unregister_fake_key(fake_xts, gen);
-            return FPKG_P2_FAIL_NATIVE_KEY;
+            uint8_t entry[FPKG_KEYTAB_ENTRY_SIZE];
+            if(fpkg_keyed_entry_from_key(ek, entry)
+            || fpkg_keyed_reserve(latch_td, entry, &keyed_slot))
+            {
+                KLOGK(KLOGK_URGENT, "P2 keyed reserve failed cid=%s", cid_text);
+                return FPKG_P2_FAIL_NATIVE_KEY;
+            }
+            __atomic_store_n(&keyed_slot->state, FPKG_KEYED_VERIFIED,
+                             __ATOMIC_RELEASE);
+            xts_handle = fpkg_keyed_handle(keyed_slot);
+            cmac_handle = KSTUFF_FPKG_CMAC_HANDLE;
+            KLOGK(KLOGK_URGENT, "P2 verify keyed handle=0x%x slot=%u",
+                  xts_handle,
+                  (unsigned)(keyed_slot - shared_area.fpkg_keyed.slots));
         }
-        xts_handle = (uint32_t)IDX_TO_HANDLE(fake_xts, gen);
-        cmac_handle = (uint32_t)IDX_TO_HANDLE(fake_cmac, gen);
+        else
+        {
+            uint16_t gen = fpkg_next_handle_generation();
+            fake_xts = register_fake_key(ek, gen);
+            if(fake_xts < 0)
+                return FPKG_P2_FAIL_NATIVE_KEY;
+            fake_cmac = register_fake_key(sk, gen);
+            if(fake_cmac < 0)
+            {
+                unregister_fake_key(fake_xts, gen);
+                return FPKG_P2_FAIL_NATIVE_KEY;
+            }
+            xts_handle = (uint32_t)IDX_TO_HANDLE(fake_xts, gen);
+            cmac_handle = (uint32_t)IDX_TO_HANDLE(fake_cmac, gen);
+        }
     }
     if(!retain_current_fpkg_plaintext_key_pair(latch_td))
     {
+        if(keyed_slot)
+            fpkg_keyed_finish_mount(latch_td, 1);
         if(fake_xts >= 0)
             unregister_fake_key(fake_xts, HANDLE_TO_GEN(xts_handle));
         if(fake_cmac >= 0)
@@ -3348,6 +3892,8 @@ static uint64_t fpkg_p2_emulate_verify_image(uint64_t* regs)
     || copy_to_kernel(frame + FPKG_P2_RESPONSE, &fake_resp, sizeof(fake_resp))
     || copy_u64_to_kernel(frame + FPKG_P2_PACKED_KEYS, packed_keys))
     {
+        if(keyed_slot)
+            fpkg_keyed_finish_mount(latch_td, 1);
         if(fake_xts >= 0)
             unregister_fake_key(fake_xts, HANDLE_TO_GEN(xts_handle));
         if(fake_cmac >= 0)
@@ -3357,6 +3903,10 @@ static uint64_t fpkg_p2_emulate_verify_image(uint64_t* regs)
     }
     if(fake_xts >= 0)
     {
+        s_fpkg_native_xts_handle = xts_handle;
+        s_fpkg_native_cmac_handle = cmac_handle;
+        __atomic_store_n(&shared_area.gp_probe.native_xts_handle, xts_handle, __ATOMIC_RELEASE);
+        __atomic_store_n(&shared_area.gp_probe.native_cmac_handle, cmac_handle, __ATOMIC_RELEASE);
         record_current_fpkg_fake_pair(latch_td, xts_handle, cmac_handle);
         KLOGK(KLOGK_URGENT, "P2 verify native handles=0x%x/0x%x",
               xts_handle, cmac_handle);
@@ -3386,36 +3936,81 @@ static uint64_t fpkg_p2_emulate_key_index(uint64_t* regs, int cmac,
     const uint64_t ctx = regs[RBX];
     const uint64_t pfs = regs[R15];
     uint64_t ctx_pfs;
-    uint32_t handle;
+    uint32_t xts_handle, cmac_handle;
     if(!is_kernel_pointer(ctx) || !is_kernel_pointer(pfs)
     || regs[RBP] <= regs[RSP]
     || regs[RBP] - regs[RSP] > FPKG_P2_IDX_MAX_CALLER_FRAME
     || kpeek64_checked(ctx + FPKG_P2_IDX_CTX_PFS, &ctx_pfs) || ctx_pfs != pfs
-    || copy_u32_from_kernel(&handle, pfs + (cmac ? FPKG_P2_IDX_PFS_CMAC_HANDLE
-                                                 : FPKG_P2_IDX_PFS_XTS_HANDLE)))
+    || copy_u32_from_kernel(&xts_handle, pfs + FPKG_P2_IDX_PFS_XTS_HANDLE)
+    || copy_u32_from_kernel(&cmac_handle, pfs + FPKG_P2_IDX_PFS_CMAC_HANDLE))
         return FPKG_P2_IDX_FAIL_CALLER;
-    const uint32_t expected_handle = cmac ? FPKG_PFS_PLAINTEXT_CMAC_HANDLE
-                                          : FPKG_PFS_PLAINTEXT_XTS_HANDLE;
-    if(handle != expected_handle)
+    struct kstuff_fpkg_keyed_slot* keyed =
+        fpkg_keyed_find(td, cmac ? FPKG_KEYED_INDEXING : FPKG_KEYED_VERIFIED);
+    if(keyed)
     {
-        uint8_t key[32];
-        int key_idx = HANDLE_TO_IDX(handle);
-        if(key_idx < 0 || !get_fake_key(key_idx, HANDLE_TO_GEN(handle), key))
+        if(cmac_handle != KSTUFF_FPKG_CMAC_HANDLE ||
+           xts_handle != fpkg_keyed_handle(keyed))
             return FPKG_P2_IDX_FAIL_HANDLE;
+    }
+    else
+    {
+        const uint32_t handle = cmac ? cmac_handle : xts_handle;
+        const uint32_t expected_handle = cmac ? FPKG_PFS_PLAINTEXT_CMAC_HANDLE
+                                              : FPKG_PFS_PLAINTEXT_XTS_HANDLE;
+        if(handle != expected_handle)
+        {
+            uint8_t key[32];
+            int key_idx = HANDLE_TO_IDX(handle);
+            if(key_idx < 0 || !get_fake_key(key_idx, HANDLE_TO_GEN(handle), key))
+                return FPKG_P2_IDX_FAIL_HANDLE;
+        }
     }
     // A native success means A53 bound the handle to a real allocated index; overwriting it would leak that index.
     if(!(uint32_t)regs[RAX])
         return FPKG_P2_IDX_FAIL_NATIVE_OK;
+    /* Plaintext, native debug and keyed packages all drive the A53 synthetic
+     * indices. Keyed packages use their slot index, plaintext uses 0xff. */
+    const uint32_t selected_handle = cmac ? cmac_handle : xts_handle;
+    const uint32_t expected_selected = cmac ? FPKG_PFS_PLAINTEXT_CMAC_HANDLE
+                                            : FPKG_PFS_PLAINTEXT_XTS_HANDLE;
+    const int native_fake = !keyed && selected_handle != expected_selected;
+    const uint32_t index_override = cmac ? FPKG_P2_IDX_CMAC_INDEX
+        : keyed ? fpkg_keyed_index(keyed) : FPKG_P2_IDX_XTS_INDEX;
     if(copy_u32_to_kernel(cmac ? ctx + FPKG_P2_IDX_CTX_CMAC_OUT
                                : regs[RBP] + FPKG_P2_IDX_XTS_OUT,
-                          cmac ? FPKG_P2_IDX_CMAC_INDEX
-                               : FPKG_P2_IDX_XTS_INDEX))
+                          index_override))
         return FPKG_P2_IDX_FAIL_COPY;
+    if(keyed)
+    {
+        if(cmac)
+        {
+            __atomic_store_n(&keyed->ctx, ctx, __ATOMIC_RELEASE);
+            if(!fpkg_keyed_advance(keyed, FPKG_KEYED_INDEXING,
+                                   FPKG_KEYED_INDEXED))
+                return FPKG_P2_IDX_FAIL_SESSION;
+        }
+        else if(!fpkg_keyed_advance(keyed, FPKG_KEYED_VERIFIED,
+                                    FPKG_KEYED_INDEXING))
+            return FPKG_P2_IDX_FAIL_SESSION;
+    }
+    else if(native_fake && !cmac
+    && __atomic_load_n(&shared_area.gp_probe.native_xts_handle, __ATOMIC_ACQUIRE) ==
+       selected_handle)
+        fpkg_outer_icv_arm(ctx);
+#if KSTUFF_P2_CLEANUP_MOUNT_ARM
     // Pre-arm cleanup on ctx->mtx for failed mountppfs() unwinds (EchoStretch#110),
-    // which call cleanup_a53io_pkg_keys() before sceSblPfsClearKey(). Normal nmount
-    // exit disarms this cleanly in fpkg_p2_release_scope().
+    // which call cleanup_a53io_pkg_keys() before sceSblPfsClearKey(). Disabled by
+    // default while isolating 14.42 concurrent mount/ppfs hang reports.
     if(cmac)
-        (void)fpkg_p2_arm_cleanup_ctx(scope, ctx, td, 1);
+    {
+        uint64_t cleanup = fpkg_p2_arm_cleanup_ctx(scope, ctx, td, 1);
+        if(cleanup)
+            fpkg_p2_cleanup_fail(cleanup);
+    }
+#else
+    (void)scope;
+    (void)td;
+#endif
     regs[RAX] = 0;
     METRIC_INC(fpkg_plaintext_g6_applied);
     observe_current_syscall_emulated();
@@ -3593,6 +4188,9 @@ static int fpkg_p2_pair_synthetic_or_fake(uint32_t xts_handle,
     if(xts_handle == FPKG_PFS_PLAINTEXT_XTS_HANDLE
     && cmac_handle == FPKG_PFS_PLAINTEXT_CMAC_HANDLE)
         return 1;
+    if(kstuff_fpkg_keyed_entry(xts_handle) >= 0 &&
+       cmac_handle == KSTUFF_FPKG_CMAC_HANDLE)
+        return 1;
     int xts_key = HANDLE_TO_IDX(xts_handle);
     int cmac_key = HANDLE_TO_IDX(cmac_handle);
     return xts_key >= 0 && cmac_key >= 0 && xts_key != cmac_key;
@@ -3616,12 +4214,13 @@ static uint64_t fpkg_p2_emulate_clear_key(uint64_t* regs,
     }
     const int is_plaintext = xts_handle == FPKG_PFS_PLAINTEXT_XTS_HANDLE
                           && cmac_handle == FPKG_PFS_PLAINTEXT_CMAC_HANDLE;
+    const int is_keyed = kstuff_fpkg_keyed_entry(xts_handle) >= 0;
     const int xts_key_idx = HANDLE_TO_IDX(xts_handle);
     const int cmac_key_idx = HANDLE_TO_IDX(cmac_handle);
-    const int legacy_fake = !is_plaintext
+    const int legacy_fake = !is_plaintext && !is_keyed
                          && fpkg_p2_pair_is_legacy_fake(xts_key_idx,
                                                         cmac_key_idx);
-    if(!is_plaintext)
+    if(!is_plaintext && !is_keyed)
     {
         uint8_t xts_key[32], cmac_key[32];
         if(xts_key_idx < 0 || cmac_key_idx < 0
@@ -3649,10 +4248,19 @@ static uint64_t fpkg_p2_emulate_clear_key(uint64_t* regs,
         return hook_failure;
     }
     uint64_t failure = 0;
-    if(!is_plaintext)
+    if(!is_plaintext && !is_keyed)
     {
+        uint64_t clear_pfs = 0, clear_ctx = 0;
+        if(!kpeek64_checked(regs[RBP] + FPKG_P2_CLEAR_SAVED_RBX, &clear_pfs)
+        && is_kernel_pointer(clear_pfs)
+        && !kpeek64_checked(clear_pfs + FPKG_P2_PFS_A53IO_CTX, &clear_ctx)
+        && is_kernel_pointer(clear_ctx))
+            fpkg_outer_icv_disarm(clear_ctx);
+        else
+            fpkg_outer_icv_disarm(0);
         unregister_fake_handle(xts_handle);
         unregister_fake_handle(cmac_handle);
+        clear_fpkg_native_handles(xts_handle, cmac_handle);
     }
     // FD/FC (and native-debug fake handles) are never in the tree, so -2 would fail the unmount forever even after the count was lost (e.g. kstuff reloaded).
     if(release_fpkg_plaintext_key_pair(NULL, NULL))

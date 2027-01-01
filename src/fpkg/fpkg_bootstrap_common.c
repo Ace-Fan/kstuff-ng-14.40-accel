@@ -17,7 +17,11 @@ void fpkg_bootstrap_reset_success(void) {
     g_success_lane = 0;
 }
 
+/* A second worker run (key hook) must keep the attempt that installed the base
+ * patch as the reported success location. */
 void fpkg_bootstrap_record_success(unsigned cycle, unsigned lane) {
+    if (g_success_cycle)
+        return;
     g_success_cycle = cycle;
     g_success_lane = lane;
 }

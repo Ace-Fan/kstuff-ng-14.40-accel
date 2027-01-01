@@ -382,6 +382,8 @@ void klogk(int cls, const char* fmt, ...)
     klogk_puts(&line, " t=");
     klogk_putu(&line, uelf_rdtsc() >> 20, 10);
     klogk_putc(&line, ' ');
+    if(cls == KLOGK_URGENT)
+        klogk_puts(&line, "! ");
     __builtin_va_list ap;
     __builtin_va_start(ap, fmt);
     klogk_vformat(&line, fmt, ap);

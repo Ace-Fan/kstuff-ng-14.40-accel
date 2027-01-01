@@ -110,7 +110,7 @@ static void copyin_page_or_die(uint64_t dst, const uint64_t page[512])
 
 #if KSTUFF_KELF_NO_TF
 // Larger P2 UELF images likely overflow one 4 MiB block mid-install, so refill with smaller blocks and log each refill.
-static uint64_t mem_blocks[32];
+static uint64_t mem_blocks[64];
 enum { KMALLOC_CHUNK_SIZE = 1 << 20 };
 #else
 static uint64_t mem_blocks[8];
@@ -1796,27 +1796,337 @@ static int scan_and_patch_shellcore_text(
         }
     }
 
-    if(!st.rif_ioctl_found || st.rif_ioctl_matches != 1)
     {
-        klog_printf("kstuff-ng: DIAG RIF ioctl result bypass skipped: %d matches\n",
-                    st.rif_ioctl_matches);
-    }
-    else
-    {
-        const uint8_t patch[3] = { 0x31, 0xC0, 0xC3 };
-        if(lock_shellcore_range(pid, shellcore_base + st.rif_ioctl_site,
-                                sizeof(patch), locked)
-        || phys_copyin(shellcore_base + st.rif_ioctl_site, patch,
-                       sizeof(patch), dmap, cr3))
+        /* Prefer a unique 14.20+ default match (14.42 has an unrelated copy of
+         * the 14.00 cmp tail alongside the real RifMgr ioctl mapper); fall back
+         * to the 14.00 tail only when the default signature has 0 matches. */
+        int use_alt = 0;
+        uint64_t rif_site = 0;
+        int have_rif_site = 0;
+        if(st.rif_ioctl_found && st.rif_ioctl_matches == 1)
         {
-            shellcore_fpkg_fail("RIF ioctl ShellCore patch failed");
-            return -1;
+            rif_site = st.rif_ioctl_site;
+            have_rif_site = 1;
         }
-        klog_printf("kstuff-ng: DIAG RIF ioctl result bypass ShellCore+0x%lx\n",
-                    (unsigned long)st.rif_ioctl_site);
+        else if(st.rif_ioctl_matches == 0 && st.rif_ioctl_1400_found
+             && st.rif_ioctl_1400_matches == 1)
+        {
+            rif_site = st.rif_ioctl_1400_site;
+            have_rif_site = 1;
+            use_alt = 1;
+        }
+        if(!have_rif_site)
+        {
+            klog_printf("kstuff-ng: DIAG RIF ioctl result bypass skipped: default=%d alt=%d\n",
+                        st.rif_ioctl_matches, st.rif_ioctl_1400_matches);
+        }
+        else
+        {
+            const uint8_t patch[3] = { 0x31, 0xC0, 0xC3 };
+            if(lock_shellcore_range(pid, shellcore_base + rif_site,
+                                    sizeof(patch), locked)
+            || phys_copyin(shellcore_base + rif_site, patch,
+                           sizeof(patch), dmap, cr3))
+            {
+                shellcore_fpkg_fail("RIF ioctl ShellCore patch failed");
+                return -1;
+            }
+            klog_printf("kstuff-ng: DIAG RIF ioctl result bypass ShellCore+0x%lx%s\n",
+                        (unsigned long)rif_site, use_alt ? " (14.00 sig)" : "");
+        }
     }
     return 0;
 }
+
+#if KSTUFF_DLC_DIAG
+/* PS5 user mappings are 16 KiB pages; keep code and data in separate mappings
+ * so mprotect(RX) on the code page cannot remove write access from the slots. */
+#define SHELLCORE_DLC_DIAG_CODE_MAP_SIZE 0x4000
+#define SHELLCORE_DLC_DIAG_DATA_MAP_SIZE 0x4000
+#define DLC_DIAG_DISPATCH_COPY 16u
+#define DLC_DIAG_MOUNT_COPY 12u
+#define DLC_DIAG_PKG_COPY 12u
+#define DLC_DIAG_NPENT_COPY 16u
+
+extern const unsigned char dlc_diag_blob_start[];
+extern const unsigned char dlc_diag_blob_end[];
+
+static int install_dlc_diag_hook(int pid, uint64_t shellcore_base,
+                                 uint64_t text_end, uint64_t dmap,
+                                 uint64_t cr3,
+                                 struct shellcore_locked_pages* locked)
+{
+    static const unsigned char ipmi_adapter_original[DLC_DIAG_DISPATCH_COPY] = {
+        0x4c, 0x89, 0xc8, 0x44, 0x8b, 0x4c, 0x24, 0x08,
+        0x48, 0x89, 0xf7, 0x89, 0xd6, 0x48, 0x89, 0xca};
+    static const unsigned char prologue_original[DLC_DIAG_MOUNT_COPY] = {
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56,
+        0x41, 0x55, 0x41, 0x54};
+
+    static const struct {
+        const char* name;
+        size_t copy_len;
+        const unsigned char* expected;
+        uint64_t marker;
+        uint64_t orig_placeholder;
+        uint64_t counter_placeholder;
+        uint64_t slots_placeholder;
+        uint64_t counter_off;
+        uint64_t slots_off;
+    } hooks[DLC_DIAG_HOOK_COUNT] = {
+        [DLC_DIAG_HOOK_DISPATCH] = {
+            "disp", DLC_DIAG_DISPATCH_COPY, ipmi_adapter_original,
+            0x1122334455667781ull, 0x1122334455667791ull,
+            0x11223344556677a1ull, 0x11223344556677a2ull,
+            0x00, 0x20,
+        },
+        [DLC_DIAG_HOOK_MOUNT] = {
+            "mount", DLC_DIAG_MOUNT_COPY, prologue_original,
+            0x1122334455667782ull, 0x1122334455667792ull,
+            0x11223344556677a3ull, 0x11223344556677a4ull,
+            0x08, 0x420,
+        },
+        [DLC_DIAG_HOOK_PKG] = {
+            "pkg", DLC_DIAG_PKG_COPY, prologue_original,
+            0x1122334455667783ull, 0x1122334455667793ull,
+            0x11223344556677a5ull, 0x11223344556677a6ull,
+            0x10, 0x820,
+        },
+        [DLC_DIAG_HOOK_NPENT] = {
+            "npent", DLC_DIAG_NPENT_COPY, ipmi_adapter_original,
+            0x1122334455667784ull, 0x1122334455667794ull,
+            0x11223344556677a7ull, 0x11223344556677a8ull,
+            0x18, 0xc20,
+        },
+    };
+
+    const uint32_t fwver = r0gdb_get_fw_version() >> 16;
+    const enum kit_type kit = get_kit_type();
+    struct dlc_diag_fw_layout layout;
+    if(kit != KIT_RETAIL || !shellcore_dlc_diag_layout_for(fwver, &layout))
+        goto unsupported;
+
+    const size_t blob_size = (size_t)((uintptr_t)dlc_diag_blob_end
+                                    - (uintptr_t)dlc_diag_blob_start);
+    static unsigned char prepared_blob[SHELLCORE_DLC_DIAG_CODE_MAP_SIZE];
+    if(blob_size == 0 || blob_size > SHELLCORE_DLC_DIAG_CODE_MAP_SIZE)
+        return 0;
+    if(text_end <= shellcore_base)
+        return 0;
+
+    uint64_t resolved_off[DLC_DIAG_HOOK_COUNT] = {0};
+    uint64_t resolved_site[DLC_DIAG_HOOK_COUNT] = {0};
+    int active_count = 0;
+
+    for(size_t h = 0; h < (size_t)DLC_DIAG_HOOK_COUNT; h++)
+    {
+        const struct dlc_diag_site_spec* spec = &layout.sites[h];
+        int matches = 0;
+        uint64_t matched_off = 0;
+        unsigned char sample[DLC_DIAG_DISPATCH_COPY] = {0};
+        uint64_t sample_off = 0;
+        int have_sample = 0;
+
+        for(size_t c = 0; c < spec->candidate_count; c++)
+        {
+            const uint64_t cand_off = spec->candidates[c];
+            const uint64_t cand_site = shellcore_base + cand_off;
+            if(cand_site < shellcore_base
+            || cand_site + hooks[h].copy_len > text_end)
+                continue;
+            unsigned char probe[DLC_DIAG_DISPATCH_COPY];
+            if(lock_shellcore_range(pid, cand_site, hooks[h].copy_len, locked)
+            || phys_copyout(probe, cand_site, hooks[h].copy_len, dmap, cr3))
+                continue;
+            if(!have_sample)
+            {
+                memcpy(sample, probe, hooks[h].copy_len);
+                sample_off = cand_off;
+                have_sample = 1;
+            }
+            if(shellcore_bytes_equal(probe, hooks[h].expected, hooks[h].copy_len))
+            {
+                matches++;
+                matched_off = cand_off;
+            }
+        }
+
+        if(matches == 1)
+        {
+            resolved_off[h] = matched_off;
+            resolved_site[h] = shellcore_base + matched_off;
+            active_count++;
+        }
+        else if(matches > 1)
+        {
+            klog_printf("kstuff-ng: dlc diag skip %s fw=0x%x ambiguous matches=%d\n",
+                        hooks[h].name, (unsigned)fwver, matches);
+        }
+        else if(have_sample)
+        {
+            klog_printf("kstuff-ng: dlc diag skip %s fw=0x%x off=+0x%lx "
+                        "got=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                        hooks[h].name, (unsigned)fwver,
+                        (unsigned long)sample_off,
+                        (unsigned)sample[0], (unsigned)sample[1],
+                        (unsigned)sample[2], (unsigned)sample[3],
+                        (unsigned)sample[4], (unsigned)sample[5],
+                        (unsigned)sample[6], (unsigned)sample[7]);
+        }
+        else
+        {
+            klog_printf("kstuff-ng: dlc diag skip %s fw=0x%x unreadable\n",
+                        hooks[h].name, (unsigned)fwver);
+        }
+    }
+
+    if(active_count == 0)
+        goto unsupported;
+
+    uint64_t syscall_target = 0;
+    if(resolve_shellcore_syscall_trampoline(pid, dmap, cr3, locked,
+                                            &syscall_target))
+        goto unsupported;
+
+    memcpy(prepared_blob, dlc_diag_blob_start, blob_size);
+    if(replace_shellcore_blob_u64(prepared_blob, blob_size,
+                                  0x4C43535953525050ull, syscall_target, 1))
+        goto unsupported;
+
+    size_t entry_off[DLC_DIAG_HOOK_COUNT] = {0};
+    for(size_t h = 0; h < (size_t)DLC_DIAG_HOOK_COUNT; h++)
+    {
+        const uint64_t orig_target = resolved_site[h]
+                                   ? (resolved_site[h] + hooks[h].copy_len)
+                                   : 0ull;
+        if(replace_shellcore_blob_u64(prepared_blob, blob_size,
+                                      hooks[h].orig_placeholder,
+                                      orig_target, 1)
+        || find_shellcore_blob_entry(prepared_blob, blob_size,
+                                     hooks[h].marker, &entry_off[h]))
+            goto unsupported;
+    }
+
+    uint64_t wrapper_base = 0;
+    for(int attempt = 0; attempt < 25; attempt++)
+    {
+        wrapper_base = remote_syscall(
+            pid, SYS_mmap, 0, SHELLCORE_DLC_DIAG_CODE_MAP_SIZE,
+            PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+            (uint64_t)-1, 0);
+        if(wrapper_base >= 0x10000 && wrapper_base < 0x0000800000000000ull)
+            break;
+        usleep(20000);
+    }
+    if(wrapper_base < 0x10000 || wrapper_base >= 0x0000800000000000ull)
+        return shellcore_fpkg_fail("dlc diag: wrapper mmap failed");
+    if(remote_syscall(pid, SYS_mlock, wrapper_base,
+                      SHELLCORE_DLC_DIAG_CODE_MAP_SIZE, 0, 0, 0, 0))
+    {
+        remote_syscall(pid, SYS_munmap, wrapper_base,
+                       SHELLCORE_DLC_DIAG_CODE_MAP_SIZE, 0, 0, 0, 0);
+        return shellcore_fpkg_fail("dlc diag: wrapper mlock failed");
+    }
+    uint64_t data_base = 0;
+    for(int attempt = 0; attempt < 25; attempt++)
+    {
+        data_base = remote_syscall(
+            pid, SYS_mmap, 0, SHELLCORE_DLC_DIAG_DATA_MAP_SIZE,
+            PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+            (uint64_t)-1, 0);
+        if(data_base >= 0x10000 && data_base < 0x0000800000000000ull)
+            break;
+        usleep(20000);
+    }
+    if(data_base < 0x10000 || data_base >= 0x0000800000000000ull
+    || data_base == wrapper_base)
+    {
+        remote_syscall(pid, SYS_munmap, wrapper_base,
+                       SHELLCORE_DLC_DIAG_CODE_MAP_SIZE, 0, 0, 0, 0);
+        return shellcore_fpkg_fail("dlc diag: data mmap failed");
+    }
+    if(remote_syscall(pid, SYS_mlock, data_base,
+                      SHELLCORE_DLC_DIAG_DATA_MAP_SIZE, 0, 0, 0, 0))
+    {
+        remote_syscall(pid, SYS_munmap, data_base,
+                       SHELLCORE_DLC_DIAG_DATA_MAP_SIZE, 0, 0, 0, 0);
+        remote_syscall(pid, SYS_munmap, wrapper_base,
+                       SHELLCORE_DLC_DIAG_CODE_MAP_SIZE, 0, 0, 0, 0);
+        return shellcore_fpkg_fail("dlc diag: data mlock failed");
+    }
+
+    for(size_t h = 0; h < (size_t)DLC_DIAG_HOOK_COUNT; h++)
+    {
+        if(replace_shellcore_blob_u64(prepared_blob, blob_size,
+                                      hooks[h].counter_placeholder,
+                                      data_base + hooks[h].counter_off, 1)
+        || replace_shellcore_blob_u64(prepared_blob, blob_size,
+                                      hooks[h].slots_placeholder,
+                                      data_base + hooks[h].slots_off, 1))
+        {
+            remote_syscall(pid, SYS_munmap, data_base,
+                           SHELLCORE_DLC_DIAG_DATA_MAP_SIZE, 0, 0, 0, 0);
+            remote_syscall(pid, SYS_munmap, wrapper_base,
+                           SHELLCORE_DLC_DIAG_CODE_MAP_SIZE, 0, 0, 0, 0);
+            return shellcore_fpkg_fail("dlc diag: wrapper data patch failed");
+        }
+    }
+
+    if(phys_copyin(wrapper_base, prepared_blob, blob_size, dmap, cr3)
+    || verify_shellcore_blob(wrapper_base, prepared_blob, blob_size,
+                             dmap, cr3))
+    {
+        remote_syscall(pid, SYS_munmap, data_base,
+                       SHELLCORE_DLC_DIAG_DATA_MAP_SIZE, 0, 0, 0, 0);
+        remote_syscall(pid, SYS_munmap, wrapper_base,
+                       SHELLCORE_DLC_DIAG_CODE_MAP_SIZE, 0, 0, 0, 0);
+        return shellcore_fpkg_fail("dlc diag: wrapper write verification failed");
+    }
+    if(remote_syscall(pid, SYS_mprotect, wrapper_base,
+                      SHELLCORE_DLC_DIAG_CODE_MAP_SIZE,
+                      PROT_READ | PROT_EXEC, 0, 0, 0))
+    {
+        remote_syscall(pid, SYS_munmap, data_base,
+                       SHELLCORE_DLC_DIAG_DATA_MAP_SIZE, 0, 0, 0, 0);
+        remote_syscall(pid, SYS_munmap, wrapper_base,
+                       SHELLCORE_DLC_DIAG_CODE_MAP_SIZE, 0, 0, 0, 0);
+        return shellcore_fpkg_fail("dlc diag: wrapper mprotect failed");
+    }
+
+    for(size_t h = 0; h < (size_t)DLC_DIAG_HOOK_COUNT; h++)
+    {
+        if(!resolved_site[h])
+            continue;
+        uint64_t wrapper_entry = wrapper_base + entry_off[h];
+        unsigned char stub[DLC_DIAG_DISPATCH_COPY];
+        memset(stub, 0x90, sizeof(stub));
+        stub[0] = 0x48;
+        stub[1] = 0xb8;
+        memcpy(stub + 2, &wrapper_entry, sizeof(wrapper_entry));
+        stub[10] = 0xff;
+        stub[11] = 0xe0;
+        if(phys_copyin(resolved_site[h], stub, hooks[h].copy_len, dmap, cr3))
+            return shellcore_fpkg_fail("dlc diag: hook patch failed");
+    }
+
+    klog_printf("kstuff-ng: dlc diag hooks installed "
+                "fw=0x%x active=%d/4 disp=+0x%lx mount=+0x%lx pkg=+0x%lx npent=+0x%lx "
+                "wrapper=0x%lx data=0x%lx\n",
+                (unsigned)fwver, active_count,
+                (unsigned long)resolved_off[DLC_DIAG_HOOK_DISPATCH],
+                (unsigned long)resolved_off[DLC_DIAG_HOOK_MOUNT],
+                (unsigned long)resolved_off[DLC_DIAG_HOOK_PKG],
+                (unsigned long)resolved_off[DLC_DIAG_HOOK_NPENT],
+                (unsigned long)wrapper_base,
+                (unsigned long)data_base);
+    return 0;
+
+unsupported:
+    klog_printf("kstuff-ng: dlc diag hooks skipped: unsupported ShellCore layout (fw=0x%x kit=%d)\n",
+                (unsigned)fwver, (int)kit);
+    return 0;
+}
+#endif
 
 static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patches)
 {
@@ -1882,8 +2192,35 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
         if(lock_shellcore_range(pid, shellcore_base + patches[i].offset,
                                 patches[i].sz, &locked))
             return -1;
-        klog_printf("kstuff-ng: DIAG S3 patch %lu off=0x%lx sz=%lu\n", (unsigned long)i,
-            (unsigned long)patches[i].offset, (unsigned long)patches[i].sz); diag_settle(60000);
+        if(!patches[i].expected)
+        {
+            unsigned char orig[8] = {0};
+            size_t snap_sz = patches[i].sz < sizeof(orig) ? patches[i].sz : sizeof(orig);
+            if(!phys_copyout(orig, shellcore_base + patches[i].offset,
+                             snap_sz, dmap, cr3))
+            {
+                char hex[sizeof(orig) * 2 + 1];
+                static const char digits[] = "0123456789abcdef";
+                for(size_t b = 0; b < snap_sz; b++)
+                {
+                    hex[b * 2] = digits[orig[b] >> 4];
+                    hex[b * 2 + 1] = digits[orig[b] & 0xf];
+                }
+                hex[snap_sz * 2] = '\0';
+                klog_printf("kstuff-ng: DIAG S3 patch %lu off=0x%lx sz=%lu orig=%s\n", (unsigned long)i,
+                    (unsigned long)patches[i].offset, (unsigned long)patches[i].sz, hex);
+            }
+            else
+                klog_printf("kstuff-ng: DIAG S3 patch %lu off=0x%lx sz=%lu orig=err\n", (unsigned long)i,
+                    (unsigned long)patches[i].offset, (unsigned long)patches[i].sz);
+            diag_settle(60000);
+        }
+        else
+        {
+            klog_printf("kstuff-ng: DIAG S3 patch %lu off=0x%lx sz=%lu\n", (unsigned long)i,
+                (unsigned long)patches[i].offset, (unsigned long)patches[i].sz);
+            diag_settle(60000);
+        }
         if(phys_copyin(shellcore_base + patches[i].offset, patches[i].data, patches[i].sz, dmap, cr3))
             return -1;
     }
@@ -1896,6 +2233,10 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
     if(install_shellcore_power_hooks(pid, shellcore_base, text_end, dmap, cr3, &locked))
         return -1;
     klog_printf("kstuff-ng: DIAG S6 power hooks installed\n"); diag_settle(120000);
+#if KSTUFF_DLC_DIAG
+    if(install_dlc_diag_hook(pid, shellcore_base, text_end, dmap, cr3, &locked))
+        return -1;
+#endif
     return 0;
 }
 
@@ -3024,6 +3365,16 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
                         (unsigned long)kread8(kms + 0xa0), (unsigned long)kread8(kms + 0xa8));
         else
             klog_printf("kstuff-ng: DIAG FPKG P2 index lock not found; get/put index hooks off\n");
+        // The keyed FPKG table lives behind the a53io globals; publish kdata for
+        // the UELF side only on a kernel whose layout is known.
+        if(FPKG_KEYTAB_FIRMWARE_SUPPORTED(fwver) && get_kit_type() == KIT_RETAIL)
+        {
+            uint64_t keyed_kdata = shared_area_kernel
+                + __builtin_offsetof(struct shared_area_layout, fpkg_keyed.kdata);
+            uint64_t base = kdata_base;
+            if(copyin(keyed_kdata, &base, 8) != 8)
+                klog_printf("kstuff-ng: DIAG FPKG P2 key table publish failed; encrypted FPKGs off\n");
+        }
 #else
         if(lock && word == 1 && copyin(gp_lock, &lock, 8) == 8 && copyin(lock + 0x18, &poison, 8) == 8)
             klog_printf("kstuff-ng: DIAG GP probe armed on SblPfs:sx 0x%lx\n", (unsigned long)lock);
@@ -3219,7 +3570,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
      * the FPKG install never completed and games could not open). */
     { extern void fpkg_manager_prewarm_a53(void); extern void fpkg_manager_wait_prewarm(void);
       fpkg_manager_prewarm_a53(); fpkg_manager_wait_prewarm(); }
-    notify("Welcome To ElKerninoStuff 0.1.7\nPlayStation 5 FW: %x.%02x (%s)\nHistorical kstuff-ng creators & maintainers: EchoStretch, Drakmor, Pharaoh2k, ArkSama, Fuuko\nMaintained by Fenix46 and BreadJS",
+    notify("Welcome To ElKerninoStuff 0.2.0\nPlayStation 5 FW: %x.%02x (%s)\nHistorical kstuff-ng creators & maintainers: EchoStretch, Drakmor, Pharaoh2k, ArkSama, Fuuko\nMaintained by Fenix46, BreadJS and Miinn",
            (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
     return 0;
 }

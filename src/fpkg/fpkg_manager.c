@@ -88,6 +88,8 @@ __asm__(".text\n"
 
 static pthread_mutex_t g_fpkg_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_patch_installed;
+/* Whether the last install also verified the A53 key hook for encrypted FPKGs. */
+static int g_key_hook_verified;
 static int g_fpkg_reboot_required;
 static pthread_t g_power_monitor_thread;
 static int g_power_monitor_started;
@@ -171,6 +173,8 @@ static int publish_ready(int ready)
     if(resolve_fpkg_kekcall_target())
         return -1;
     uint64_t ready_flags = ready ? KSTUFF_FPKG_READY_ENABLE : 0;
+    if(ready && g_key_hook_verified)
+        ready_flags |= KSTUFF_FPKG_READY_KEYED;
     return fpkg_kekcall(KSTUFF_FPKG_CONTROL_MAGIC,
                        KSTUFF_FPKG_CONTROL_PATCH_READY,
                        KSTUFF_FPKG_PROTOCOL_VERSION,
@@ -181,11 +185,12 @@ static int publish_ready(int ready)
          ? 0 : -1;
 }
 
-static int query_plaintext_fpkg_count(uint64_t *count)
+/* The retained mounts and the NO_SLEEP flag. */
+static int query_fpkg_mounts(uint64_t *active)
 {
     uint64_t result;
 
-    if(!count)
+    if(!active)
         return -1;
     if(resolve_fpkg_kekcall_target())
         return -1;
@@ -197,7 +202,16 @@ static int query_plaintext_fpkg_count(uint64_t *count)
                          KSTUFF_FPKG_CONTROL_KEKCALL);
     if(result == UINT64_MAX)
         return -1;
-    *count = result;
+    *active = result;
+    return 0;
+}
+
+static int query_plaintext_fpkg_count(uint64_t *count)
+{
+    uint64_t active;
+    if(query_fpkg_mounts(&active))
+        return -1;
+    *count = active & KSTUFF_FPKG_ACTIVE_COUNT_MASK;
     return 0;
 }
 
@@ -235,8 +249,8 @@ static int plaintext_resume_context(const struct fpkg_firmware_profile *profile,
        profile->pfs_cmac_offset != profile->pfs_xts_offset + sizeof(handles[0]) ||
        read_early_kernel(pfs + profile->pfs_xts_offset, handles, sizeof(handles)))
         return -1;
-    int synthetic_xts = handles[0] == UINT32_MAX - 2U;
-    int synthetic_cmac = handles[1] == UINT32_MAX - 3U;
+    int synthetic_xts = kstuff_fpkg_xts_handle_is_synthetic(handles[0]);
+    int synthetic_cmac = handles[1] == KSTUFF_FPKG_CMAC_HANDLE;
     if(synthetic_xts || synthetic_cmac)
         return synthetic_xts == synthetic_cmac ? 1 : -1;
 #if KSTUFF_KELF_NO_TF
@@ -555,20 +569,52 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
     return 0;
 }
 
+static void report_no_sleep_refusal(void)
+{
+    static int keyed_sleep_logged;
+    if(keyed_sleep_logged)
+        return;
+    keyed_sleep_logged = 1;
+    klog_printf("kstuff-ng: fpkg-resume: keyed FPKG failed to mount; rest mode is off until reboot\n");
+    notify("A keyed FPKG failed to mount. Rest mode is off until you reboot.");
+}
+
 static int prepare_suspend_contexts(struct power_monitor_state *monitor)
 {
     uint64_t count = 0;
+    uint64_t active = 0;
     monitor->await_resume_request = 1;
     monitor->validation_required = 1;
     if(monitor->resume_mount_count || monitor->early_resume_armed ||
-       monitor->early_resume_failed || fpkg_manager_suspend())
+       monitor->early_resume_failed)
         return -1;
-    monitor->gate_closed = 1;
-    if(query_plaintext_fpkg_count(&count))
+    /* A failed keyed mount keeps rest mode off for the rest of the boot.
+     * Reject before disabling readiness and the A53 transport. */
+    if(query_fpkg_mounts(&active))
     {
-        klog_printf("kstuff-ng: fpkg-resume: cannot query plaintext mounts before sleep\n");
+        klog_printf("kstuff-ng: fpkg-resume: cannot query FPKG mounts before sleep\n");
         return -1;
     }
+    if(active & KSTUFF_FPKG_ACTIVE_NO_SLEEP)
+    {
+        report_no_sleep_refusal();
+        return -1;
+    }
+    if(fpkg_manager_suspend())
+        return -1;
+    monitor->gate_closed = 1;
+    active = 0;
+    if(query_fpkg_mounts(&active))
+    {
+        klog_printf("kstuff-ng: fpkg-resume: cannot re-query FPKG mounts before sleep\n");
+        return -1;
+    }
+    if(active & KSTUFF_FPKG_ACTIVE_NO_SLEEP)
+    {
+        report_no_sleep_refusal();
+        return -1;
+    }
+    count = active & KSTUFF_FPKG_ACTIVE_COUNT_MASK;
     if(!count)
         return 0;
     if(count > KSTUFF_FPKG_RESUME_MAX_CONTEXTS)
@@ -814,6 +860,12 @@ static int run_install_locked(void)
         kstuff_p3_log("kstuff-ng: DIAG INSTALL result=%d total_ms=%lu\n",
                       result, (unsigned long)diag_ms);
     }
+    g_key_hook_verified = result == FPKG_PATCH_SUCCESS_KEYED;
+    if(g_key_hook_verified)
+    {
+        klog_printf("kstuff-ng: fpkg: A53 key hook for encrypted FPKGs verified\n");
+        result = FPKG_PATCH_SUCCESS;
+    }
     a53_transport_shutdown();
     kstuff_krw_unlock();
     /* A transport may report an uncertain A53 state while returning a
@@ -910,6 +962,14 @@ static int system_snapshot_allows_fpkg(struct power_monitor_state *monitor)
     return 1;
 }
 
+static int keyed_fpkg_mounts_active(void)
+{
+    uint64_t active = 0;
+    if(query_fpkg_mounts(&active))
+        return -1;
+    return (active & KSTUFF_FPKG_ACTIVE_KEYED) != 0;
+}
+
 /* Zero means ready was published.  A positive result means installation
  * completed but the system left WORKING before readiness could be enabled;
  * the monitor should wait for the next stable WORKING state. */
@@ -939,6 +999,20 @@ static int restore_fpkg_ready(struct power_monitor_state *monitor,
             klog_printf("kstuff-ng: fpkg: Installing FPKG patch. Please wait...\n");
         notify("Installing FPKG patch. Please wait...");
         result = run_install_locked();
+    }
+    if(!g_key_hook_verified)
+    {
+        int keyed = keyed_fpkg_mounts_active();
+        if(keyed != 0)
+        {
+            klog_printf("kstuff-ng: fpkg-resume: [!] keyed FPKG is mounted but the A53 key hook is not verified%s; reboot required\n",
+                        keyed < 0 ? " (mount query failed)" : "");
+            if(!fpkg_has_critical_notification())
+                fpkg_notify_critical("[!] CRITICAL: keyed FPKG mounted but A53 key hook is unavailable; reboot is required");
+            g_fpkg_reboot_required = 1;
+            g_patch_installed = 0;
+            result = FPKG_PATCH_REBOOT_REQUIRED;
+        }
     }
     if(g_patch_installed && !system_snapshot_allows_fpkg(monitor))
     {
@@ -1118,30 +1192,31 @@ static int wait_for_appswap_a53mm_idle(struct power_monitor_state *monitor)
 {
     enum {
         APPSWAP_TRACK_MAX = 32U,
-        APPSWAP_IDLE_POLLS_INITIAL = 15U,
-        APPSWAP_IDLE_POLLS_AFTER_ACTIVE = 20U,
+        APPSWAP_IDLE_POLLS_INITIAL = 5U,
+        APPSWAP_IDLE_POLLS_AFTER_ACTIVE = 12U,
         /* The ShellCore gate gives up after 60 s and a 14.23 alias-L2
          * install takes about 21 s, so leave room for both. */
         APPSWAP_MAX_WAIT_POLLS = 250U,
         /* Used when no worker thread was found (unknown thread layout). */
         APPSWAP_BLIND_WAIT_POLLS = 100U,
-        /* 14.40/14.42: do not release forceResumeAllApps while APPSWAP/A53MM
+        /* 14.42: do not release forceResumeAllApps while APPSWAP/A53MM
          * restore may still be running. A premature release was followed by
          * A53 ZCN errors and a wedged storage stack on 14.42. Keep a longer
          * quiet window and a minimum hold (100 ms poll tick), while capping
          * max wait at 30 s so APPSWAP wait + A53 reinstall fit inside the
-         * 60 s ShellCore gate timeout. */
+         * 60 s ShellCore gate timeout. 14.00-14.40 use a 0.5s/1.2s quiet
+         * window (hardware-verified on 14.40, saving ~3.5-4.5 s per wake). */
         APPSWAP_SLOW_QUIET_POLLS = 50U,
         APPSWAP_SLOW_MIN_HOLD_POLLS = 150U,
         APPSWAP_SLOW_MAX_WAIT_POLLS = 300U,
     };
     const uint32_t fw = kernel_get_fw_version() >> 16;
-    const int slow_wake = fw == 0x1440U || fw == 0x1442U;
+    const int slow_wake = fw == 0x1442U;
     const unsigned initial_polls = slow_wake ? APPSWAP_SLOW_QUIET_POLLS
                                              : APPSWAP_IDLE_POLLS_INITIAL;
     const unsigned after_active_polls = slow_wake ? APPSWAP_SLOW_QUIET_POLLS
                                                   : APPSWAP_IDLE_POLLS_AFTER_ACTIVE;
-    const unsigned min_hold_polls = (fw == 0x1442U) ? APPSWAP_SLOW_MIN_HOLD_POLLS : 0U;
+    const unsigned min_hold_polls = slow_wake ? APPSWAP_SLOW_MIN_HOLD_POLLS : 0U;
     const unsigned max_wait_polls = slow_wake ? APPSWAP_SLOW_MAX_WAIT_POLLS
                                               : APPSWAP_MAX_WAIT_POLLS;
     struct appswap_thread_sample threads[APPSWAP_TRACK_MAX];
@@ -1505,14 +1580,15 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
     if(request == FPKG_SUSPEND_CANCEL)
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
     monitor->await_resume_request = 0;
-    uint64_t count = 0;
-    if(query_plaintext_fpkg_count(&count))
+    uint64_t count = 0, active = 0;
+    if(query_fpkg_mounts(&active))
     {
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
         monitor->await_resume_request = 1;
         complete_resume_gate_request(monitor, 0);
         return;
     }
+    count = active & KSTUFF_FPKG_ACTIVE_COUNT_MASK;
     monitor->no_retained_mounts = !count && request == FPKG_RESUME_REQUEST;
     if(!count)
     {

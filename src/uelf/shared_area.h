@@ -1,12 +1,16 @@
 #pragma once
 
 #include <stdint.h>
+#include "fpkg-keytab.h"
 
 #ifndef KSTUFF_OBS
 #define KSTUFF_OBS 0
 #endif
 #ifndef KSTUFF_FPKG_P2
 #define KSTUFF_FPKG_P2 0
+#endif
+#ifndef KSTUFF_P2_CLEANUP_MOUNT_ARM
+#define KSTUFF_P2_CLEANUP_MOUNT_ARM 0
 #endif
 #ifndef KSTUFF_DIAG_RETAIL_PROBE
 #define KSTUFF_DIAG_RETAIL_PROBE 0
@@ -113,6 +117,18 @@ struct kstuff_klogk
 #define KSTUFF_GP_PROBE_POISON 0xdeb6c0ffee000000ull
 
 /* Filled by UELF on the first lock-owner fault and polled by kstuff's main thread, which klogs it. */
+#if KSTUFF_FPKG_P2
+struct kstuff_fpkg_outer_slot
+{
+    uint32_t state;
+    uint32_t key_handle;
+    uint64_t buf;
+    uint64_t tweak;
+    uint64_t real_ret;
+};
+enum { SHARED_FPKG_OUTER_SLOTS = 4 };
+#endif
+
 struct kstuff_gp_probe
 {
     uint64_t lock;
@@ -169,6 +185,31 @@ struct kstuff_gp_probe
     uint64_t cleanup_planted;
     uint64_t cleanup_emulated;
     uint64_t cleanup_last_failure;
+    /* Global kms waiter flags stripped by an earlier getter (!last), preserved across overlapping mounts/aborts. */
+    uint64_t idx_parked_waiters;
+    uint64_t idx_parked_reattach;
+    /* Unscoped/temp unmount arms (logged as a counter instead of per-unmount klog spam). */
+    uint64_t temp_unmount_arms;
+    /* P2 cleanup safety counters: contested restores, foreign/non-cleanup hits, drained rearm-vs-disarm races, arm errors. */
+    uint64_t cleanup_contested_restores;
+    uint64_t cleanup_foreign_hits;
+    uint64_t cleanup_rearm_race;
+    uint64_t cleanup_arm_errors;
+    /* Native outer FPKG CPU decrypt hook counters. */
+    uint64_t outer_arms;
+    uint64_t outer_faults;
+    uint64_t outer_returns;
+    uint64_t outer_ok;
+    uint64_t outer_fail;
+    uint64_t outer_disarms;
+    uint64_t outer_test;
+    /* Shared across per-CPU UELF copies: native debug handles, ICV poison state and in-flight read slots. */
+    uint64_t outer_ctx;
+    uint64_t outer_icv_real;
+    uint64_t outer_armed;
+    uint64_t native_xts_handle;
+    uint64_t native_cmac_handle;
+    struct kstuff_fpkg_outer_slot outer_slots[SHARED_FPKG_OUTER_SLOTS];
 #endif
 };
 
@@ -191,6 +232,15 @@ struct kstuff_gp_probe
 #define KSTUFF_CLEANUP_MTX_POISON 0xdeb1c0ffee000000ull
 #define KSTUFF_CLEANUP_MTX_POISON_SLOT_SHIFT 8
 #define KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK (0x7ull << KSTUFF_CLEANUP_MTX_POISON_SLOT_SHIFT)
+/* Encoding inside kstuff_fpkg_scope.p2_cleanup_pa: bits 0..54 hold the 8-byte-aligned
+ * DMEM offset, bit 55 marks disarm-in-progress, and bits 56..63 count in-flight
+ * readers (rearm/foreign-restore) so disarm waits for them before restoring and
+ * clearing the slot. */
+#define FPKG_P2_CLEANUP_PA_MASK      ((1ull << 55) - 1)
+#define FPKG_P2_CLEANUP_PA_DISARMING (1ull << 55)
+#define FPKG_P2_CLEANUP_PA_REF_SHIFT 56
+#define FPKG_P2_CLEANUP_PA_REF_ONE   (1ull << FPKG_P2_CLEANUP_PA_REF_SHIFT)
+#define FPKG_P2_CLEANUP_PA_REF_MASK  (0xffull << FPKG_P2_CLEANUP_PA_REF_SHIFT)
 
 /* Outcomes of hijacked sceSblPfsClearKey lock returns, relayed to klog. */
 struct kstuff_fpkg_p2_clear_stats
@@ -376,11 +426,7 @@ enum {
     SHARED_IOCTL_COM_TRACK_CAP = 128,
 };
 
-#if KSTUFF_OBS || KSTUFF_FPKG_P2 || KSTUFF_FSELF_P3 || KSTUFF_KELF_NO_TF
-enum { SHARED_AREA_SIZE = 16384 };
-#else
-enum { SHARED_AREA_SIZE = 8192 };
-#endif
+enum { SHARED_AREA_SIZE = 24576 };
 
 struct kstuff_fpkg_plaintext_latch
 {
@@ -426,6 +472,37 @@ struct kstuff_fpkg_plaintext_staging
     uint8_t superblock[0x5a0];
     /* Embedded CNT header: content id at +0x40 is needed for native debug FPKG key derivation. */
     uint8_t cnt_header[0x100];
+    /* Passcode verifier read from the embedded CNT KEYS entry. */
+    uint8_t verifier[0x20];
+};
+
+/* An encrypted FPKG and its key table entry; the slot number is the entry
+ * number and its AES index pair is FIRST_ID + 2 * slot. */
+struct kstuff_fpkg_keyed_slot
+{
+    /* FPKG_KEYED_* state from fpkg_keyed.h. */
+    uint64_t state;
+    /* Thread whose mount syscall still owns the slot, 0 once mounted. */
+    uint64_t td;
+    /* a53io ctx that holds the key index. */
+    uint64_t ctx;
+    /* Expected table contents, restored after rest mode if lost. */
+    uint8_t entry[FPKG_KEYTAB_ENTRY_SIZE];
+};
+
+struct kstuff_fpkg_keyed
+{
+    /* kdata base, published by kstuff on supported retail kernels; 0 keeps
+     * encrypted packages on the legacy path. */
+    uint64_t kdata;
+    /* The key hook was verified behind the current fpkg_a53_patch_ready. */
+    uint64_t ready;
+    /* FPKG_KEYTAB_FAIL_* bits that ended support for this boot. */
+    uint64_t refused;
+    /* A failed keyed mount left suspend callbacks on freed memory; rest mode
+     * is refused until reboot. */
+    uint64_t no_sleep;
+    struct kstuff_fpkg_keyed_slot slots[FPKG_KEYTAB_ENTRIES];
 };
 
 struct kstuff_metrics
@@ -839,6 +916,7 @@ struct shared_area_layout
     uint64_t fpkg_plaintext_key_pairs_reserved;
     /* Kernel-only pool of shadow contexts; no UELF alias is needed. */
     uint64_t fpkg_resume_shadow_kernel;
+    struct kstuff_fpkg_keyed fpkg_keyed;
 #if KSTUFF_KELF_NO_TF
     struct kstuff_gp_probe gp_probe;
 #endif
@@ -911,9 +989,10 @@ _Static_assert(SHARED_FPKG_SCOPE_SLOTS <= 8, "cleanup mutex poison slot mask req
 #define KSTUFF_KLOGK_SIZE 0
 #endif
 #define KSTUFF_FAKE_KEY_GENS_SIZE sizeof(struct kstuff_fake_key_gens)
+#define KSTUFF_FPKG_KEYED_SIZE sizeof(struct kstuff_fpkg_keyed)
 #if KSTUFF_OBS
-_Static_assert(sizeof(struct shared_area_layout) == 14464 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_KLOGK_SIZE + KSTUFF_FAKE_KEY_GENS_SIZE, "unexpected shared_area size");
+_Static_assert(sizeof(struct shared_area_layout) == 14496 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FPKG_KEYED_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_KLOGK_SIZE + KSTUFF_FAKE_KEY_GENS_SIZE, "unexpected shared_area size");
 #else
-_Static_assert(sizeof(struct shared_area_layout) == 8296 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_KLOGK_SIZE + KSTUFF_FAKE_KEY_GENS_SIZE, "unexpected non-OBS shared_area size");
+_Static_assert(sizeof(struct shared_area_layout) == 8328 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FPKG_KEYED_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_KLOGK_SIZE + KSTUFF_FAKE_KEY_GENS_SIZE, "unexpected non-OBS shared_area size");
 #endif
 _Static_assert(sizeof(struct shared_area_layout) <= SHARED_AREA_SIZE, "shared_area must fit in configured mapping");

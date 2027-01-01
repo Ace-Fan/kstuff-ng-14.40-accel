@@ -27,6 +27,8 @@ KSTUFF_DIAG_TEXTDUMP ?= 0
 KSTUFF_DIAG_MARKERS ?= 0
 # Diagnostic: arm SblPfs:sx on every FPKG nmount and log verifyImage sx return state (retail probe).
 KSTUFF_DIAG_RETAIL_PROBE ?= 0
+# Diagnostic-only ShellCore hooks for the PS5 add-on mount/request path.
+KSTUFF_DLC_DIAG ?= 0
 # 14.xx no-TF only: FPKG verifyImage via SblPfs:sx owner poisoning (P1) plus return-address hijack (P2)
 KSTUFF_FPKG_P2 ?= 1
 ifneq ($(KSTUFF_FPKG_P2),0)
@@ -54,9 +56,13 @@ ifeq ($(KSTUFF_KELF_NO_TF),0)
 $(error KSTUFF_KLOGK requires KSTUFF_KELF_NO_TF=1)
 endif
 endif
+# 14.xx P2: pre-arm cleanup_a53io_pkg_keys ctx->mtx during nmount (for failed mountppfs unwind).
+# Off by default while isolating 14.42 concurrent mount/ppfs hang reports.
+KSTUFF_P2_CLEANUP_MOUNT_ARM ?= 0
 KSTUFF_FSELF_P3_NOXO ?= 1
-# 14.xx diagnostic file logger (/data/kstuff_p3.log); off by default to avoid unbounded SSD writes
-KSTUFF_P3_FILE_LOG ?= 0
+# 14.xx diagnostic file logger (/data/kstuff_p3.log):
+#   0 = off, 1 = minimal release log (default), 2 = full verbose trace
+KSTUFF_P3_FILE_LOG ?= 1
 # Accel fork: A53 command-1 copy window for the 14.xx alias race. Follow
 # EchoStretch upstream's conservative 0x171140 default (0712647: lower values
 # need per-firmware S3 stress; 0x80000 broke S3 wake on 14.42). The knob stays
@@ -65,7 +71,7 @@ KSTUFF_ALIAS_RACE_COPY_SIZE ?= 0x171140
 # Turbo build: skip post-race PTE/alias readback verification (worker reply
 # checks stay enforced). Default 0 = full verification.
 KSTUFF_SKIP_RACE_VERIFY ?= 0
-CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_P3_FILE_LOG=$(KSTUFF_P3_FILE_LOG) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE) -DKSTUFF_DIAG_TEXTDUMP=$(KSTUFF_DIAG_TEXTDUMP) -DKSTUFF_DIAG_MARKERS=$(KSTUFF_DIAG_MARKERS) -DKSTUFF_DIAG_RETAIL_PROBE=$(KSTUFF_DIAG_RETAIL_PROBE) -DKSTUFF_ALIAS_RACE_COPY_SIZE=$(KSTUFF_ALIAS_RACE_COPY_SIZE) -DKSTUFF_SKIP_RACE_VERIFY=$(KSTUFF_SKIP_RACE_VERIFY)
+CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_P2_CLEANUP_MOUNT_ARM=$(KSTUFF_P2_CLEANUP_MOUNT_ARM) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_P3_FILE_LOG=$(KSTUFF_P3_FILE_LOG) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE) -DKSTUFF_DIAG_TEXTDUMP=$(KSTUFF_DIAG_TEXTDUMP) -DKSTUFF_DIAG_MARKERS=$(KSTUFF_DIAG_MARKERS) -DKSTUFF_DIAG_RETAIL_PROBE=$(KSTUFF_DIAG_RETAIL_PROBE) -DKSTUFF_DLC_DIAG=$(KSTUFF_DLC_DIAG) -DKSTUFF_ALIAS_RACE_COPY_SIZE=$(KSTUFF_ALIAS_RACE_COPY_SIZE) -DKSTUFF_SKIP_RACE_VERIFY=$(KSTUFF_SKIP_RACE_VERIFY)
 ifneq ($(KSTUFF_DIAG_STDOUT),0)
 CPPFLAGS += -Dklog_printf=diag_klog_printf
 else
@@ -86,7 +92,9 @@ endif
 endif
 ifneq ($(KSTUFF_P3_FILE_LOG),0)
 ifneq ($(KSTUFF_P3_FILE_LOG),1)
-$(error KSTUFF_P3_FILE_LOG must be 0 or 1)
+ifneq ($(KSTUFF_P3_FILE_LOG),2)
+$(error KSTUFF_P3_FILE_LOG must be 0, 1, or 2)
+endif
 endif
 endif
 
@@ -107,10 +115,15 @@ OBJS := $(SRC:.c=.o)
 OBJS += src/core/end_shim.o
 
 FREESTANDING := src/r0run.o src/core/shellcore_hooks/fpkg_mount_blob.o src/core/shellcore_hooks/fpkg_resume_blob.o
+ifeq ($(KSTUFF_DLC_DIAG),1)
+FREESTANDING += src/core/shellcore_hooks/dlc_diag_blob.o
+endif
 
 FPKG_BUILD := build/fpkg
 FPKG_ALIAS_IMAGES := $(FPKG_BUILD)/fpkg_alias_worker.bin
 FPKG_ALIAS_OBJ := $(FPKG_BUILD)/fpkg_alias_embed.o
+FPKG_KEY_HOOK_IMAGE := $(FPKG_BUILD)/fpkg_key_hook.bin
+FPKG_KEY_HOOK_OBJ := $(FPKG_BUILD)/fpkg_key_hook_embed.o
 
 PYTHON ?= python3
 FW_PATCH_SCRIPT := scripts/patch_fw_1423.py
@@ -138,8 +151,8 @@ LDLIBS := -lkernel \
 
 all: kstuff.elf
 
-kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_ALIAS_OBJ) Makefile $(FW_PATCH_SCRIPT)
-	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_ALIAS_OBJ) $(LDLIBS) -Wl,-s
+kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_ALIAS_OBJ) $(FPKG_KEY_HOOK_OBJ) Makefile $(FW_PATCH_SCRIPT)
+	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_ALIAS_OBJ) $(FPKG_KEY_HOOK_OBJ) $(LDLIBS) -Wl,-s
 	$(PYTHON) $(FW_PATCH_SCRIPT) $@
 
 CORE_CFLAGS := $(CFLAGS) -O0 -fno-stack-protector -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
@@ -181,6 +194,13 @@ src/core/shellcore_hooks/fpkg_resume.bin: src/core/shellcore_hooks/fpkg_resume.a
 src/core/shellcore_hooks/fpkg_resume_blob.o: src/core/shellcore_hooks/fpkg_resume_blob.asm src/core/shellcore_hooks/fpkg_resume.bin
 	$(YASM) -f elf64 $< -o $@
 
+src/core/shellcore_hooks/dlc_diag.bin: src/core/shellcore_hooks/dlc_diag.asm $(BUILD_CONFIG)
+	$(YASM) -f bin $< -o $@
+	@test $$(wc -c < $@) -le $$((0x2000)) || (echo "dlc_diag.bin exceeds the ShellCore diagnostic mapping"; rm -f $@; false)
+
+src/core/shellcore_hooks/dlc_diag_blob.o: src/core/shellcore_hooks/dlc_diag_blob.asm src/core/shellcore_hooks/dlc_diag.bin
+	$(YASM) -f elf64 $< -o $@
+
 $(FPKG_BUILD):
 	mkdir -p $@
 
@@ -192,6 +212,16 @@ $(FPKG_BUILD)/fpkg_alias_worker.bin: src/fpkg/fpkg_alias_worker.S src/fpkg/fpkg_
 	$(FPKG_A53_LD) --target=aarch64-none-elf -Wl,-e,fpkg_write_blob_start -Wl,-Ttext,0 -nostdlib -o $(FPKG_BUILD)/fpkg_alias_worker.elf $(FPKG_BUILD)/fpkg_alias_worker.o
 	$(FPKG_A53_OBJCOPY) -O binary --only-section=.text $(FPKG_BUILD)/fpkg_alias_worker.elf $@
 	@test $$(wc -c < $@) -eq 952
+
+$(FPKG_KEY_HOOK_OBJ): src/fpkg/fpkg_key_hook_embed.S $(FPKG_KEY_HOOK_IMAGE) $(BUILD_CONFIG) | $(FPKG_BUILD)
+	$(CC) $(CPPFLAGS) -DFPKG_KEY_HOOK_BIN='"$(FPKG_KEY_HOOK_IMAGE)"' -c $< -o $@
+
+# Linked at the address where it is installed: it references stock A53 code.
+$(FPKG_KEY_HOOK_IMAGE): src/fpkg/fpkg_key_hook.S src/fpkg/fpkg_key_hook.h include/fpkg-keytab.h | $(FPKG_BUILD)
+	$(FPKG_A53_CC) --target=aarch64-none-elf -Iinclude -Isrc/fpkg -x assembler-with-cpp -c $< -o $(FPKG_BUILD)/fpkg_key_hook.o
+	$(FPKG_A53_LD) --target=aarch64-none-elf -Wl,-e,fpkg_key_hook_start -Wl,-Ttext,0x04e5dd08 -nostdlib -o $(FPKG_BUILD)/fpkg_key_hook.elf $(FPKG_BUILD)/fpkg_key_hook.o
+	$(FPKG_A53_OBJCOPY) -O binary --only-section=.text $(FPKG_BUILD)/fpkg_key_hook.elf $@
+	@test $$(wc -c < $@) -eq 200
 
 # ---------------------------------------------------------------------------
 # Pinned crypto submodules
@@ -312,7 +342,7 @@ src/core/end_shim.o: src/core/end_shim.S $(BUILD_CONFIG)
 clean:
 	rm -f $(OBJS) $(FREESTANDING) kstuff.elf
 	find src build -name '*.d' -delete 2>/dev/null || true
-	rm -f src/kelf src/kelf.o src/core/shellcore_hooks/fpkg_mount.bin src/core/shellcore_hooks/fpkg_resume.bin src/structs.inc
+	rm -f src/kelf src/kelf.o src/core/shellcore_hooks/fpkg_mount.bin src/core/shellcore_hooks/fpkg_resume.bin src/core/shellcore_hooks/dlc_diag.bin src/structs.inc
 	rm -f src/uelf/uelf src/uelf/uelf.bin src/uelf/crt.o
 	rm -f $(BUILD_CONFIG)
 	rm -rf $(FPKG_BUILD)
