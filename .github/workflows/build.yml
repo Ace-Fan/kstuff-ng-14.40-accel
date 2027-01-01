@@ -115,7 +115,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" dist/* --clobber
+        run: |
+          if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -q '^kstuff-ng-p2k-.*\.elf$'; then
+            echo "Release $TAG already has a kstuff-ng-p2k-*.elf asset; skipping duplicate kstuff.elf upload."
+            exit 0
+          fi
+          gh release upload "$TAG" dist/* --clobber
 
   publish-repo-json:
     if: github.event_name == 'release'
