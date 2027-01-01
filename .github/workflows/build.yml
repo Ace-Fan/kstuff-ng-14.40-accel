@@ -116,3 +116,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.event.release.tag_name }}
         run: gh release upload "$TAG" dist/* --clobber
+
+  publish-repo-json:
+    if: github.event_name == 'release'
+    needs: publish
+    permissions:
+      contents: write
+    uses: ./.github/workflows/payload-manager.yml
+    with:
+      tag: ${{ github.event.release.tag_name }}
