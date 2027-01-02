@@ -9,6 +9,9 @@ name: Sync upstream
 #                 A failed verification build opens an issue.
 # - Conflicts   : nothing is pushed; an issue listing conflicting files and new upstream commits
 #                 is opened (deduplicated per branch + upstream commit).
+# - Upstream edits under .github/workflows are intentionally dropped from the merge commit:
+#   the GITHUB_TOKEN cannot push workflow changes, and these branches keep their own CI files.
+#   If that leaves the build broken, the verification build fails and opens an issue.
 #
 # Note: scheduled workflows only run from the default branch.
 
@@ -127,6 +130,14 @@ jobs:
 
           if [ "$rc" -eq 0 ]; then
             echo "merged=1" >> "$GITHUB_OUTPUT"
+            # GITHUB_TOKEN is not allowed to create/update files under .github/workflows,
+            # so keep this branch's own workflow files instead of taking upstream's.
+            if ! git diff --quiet HEAD^1 HEAD -- .github/workflows; then
+              git rm -r -q --ignore-unmatch .github/workflows
+              git checkout HEAD^1 -- .github/workflows
+              git commit --amend --no-edit --quiet
+              echo "Kept this branch's .github/workflows (upstream workflow changes skipped)."
+            fi
             echo "merge_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           else
             echo "merged=0" >> "$GITHUB_OUTPUT"
