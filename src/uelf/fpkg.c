@@ -10,6 +10,7 @@
 #include "fpkg-control.h"
 #include "fpkg-firmware-profile.h"
 #include "fpkg_key.h"
+#include "fpkg_fih.h"
 #include "fpkg_keyed.h"
 #include "klogk.h"
 
@@ -260,6 +261,7 @@ static uint64_t load_u64_unaligned(const uint8_t* p)
     return value;
 }
 
+
 /* 0 and the key table entry, or -1 unless the package uses the default passcode. */
 static int derive_staged_fpkg_entry(const struct kstuff_fpkg_plaintext_staging* staging,
                                     uint8_t entry[FPKG_KEYTAB_ENTRY_SIZE])
@@ -296,6 +298,7 @@ static uint64_t validate_fpkg_plaintext_staging(
     if(staging->keyed && fih[FPKG_FIH_SIGNED]) failed |= 1ull << 10;
     return failed;
 }
+
 
 static int get_current_fpkg_thread(uint64_t* td)
 {
@@ -864,6 +867,22 @@ int control_fpkg_plaintext_request(uint64_t magic, uint64_t mode,
     }
     if(staging->keyed)
     {
+        /*
+         * Decline entitlement-only (0-user-file) packages: let the native
+         * encrypted verify fail (EICV, the pre-#175 path) so the game consumes
+         * the entitlement instead of mounting an empty addcont it may crash on.
+         * Returning before the latch arms is the existing "did not arm" clean
+         * failure, so nothing is planted and no cleanup is owed.
+         */
+        if(fpkg_fih_entitlement_only(staging->fih))
+        {
+            KLOGK(KLOGK_URGENT,
+                  "fpkg: declined entitlement-only addcont (0 user files); the"
+                  " game's entitlement already unlocks it, so this is not a"
+                  " kstuff error");
+            release_fpkg_plaintext_staging(td);
+            return EINVAL;
+        }
         // Derived again, as the validation above runs again: ARM must not depend on CHECK having passed, and this takes microseconds.
         uint8_t entry[FPKG_KEYTAB_ENTRY_SIZE];
         int error = derive_staged_fpkg_entry(staging, entry)
@@ -1327,11 +1346,23 @@ static void klogk_crypto_fail(const char* why, const uint64_t msg_data[CRYPTO_ME
           __atomic_load_n(&shared_area.ready_mask, __ATOMIC_RELAXED));
 }
 
+static int is_issued_fake_handle(uint32_t handle)
+{
+    if(HANDLE_TO_IDX(handle) < 0)
+        return 0;
+    uint32_t seq = __atomic_load_n(&shared_area.fake_key_gens.seq, __ATOMIC_RELAXED);
+    if(!seq)
+        return 0;
+    if(seq < 0xffffu && HANDLE_TO_GEN(handle) > seq)
+        return 0;
+    return 1;
+}
+
 /* The handle is one of ours but its key is gone: the secure module never issued it and will reject it. */
 static int is_dead_fake_key_message(const uint64_t msg_data[CRYPTO_MESSAGE_DATA_QWORDS])
 {
-    return (is_xts_message(msg_data) && HANDLE_TO_IDX(msg_data[5]) >= 0)
-        || (is_hmac_message(msg_data) && HANDLE_TO_IDX(msg_data[20]) >= 0);
+    return (is_xts_message(msg_data) && is_issued_fake_handle((uint32_t)msg_data[5]))
+        || (is_hmac_message(msg_data) && is_issued_fake_handle((uint32_t)msg_data[20]));
 }
 #endif
 
