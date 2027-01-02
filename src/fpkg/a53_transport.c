@@ -1592,16 +1592,49 @@ static int coredump_task_layout_known(void) {
            context == g_mp4sc;
 }
 
-/* FINISH zeroes the state, and a task still queued then would start a new coredump, so require the queue to stay empty first. */
+static uint64_t alias_1423_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t alias_1423_now_ms(void) {
+    return alias_1423_now_ns() / 1000000ULL;
+}
+
+/* FINISH zeroes the state, and a task still queued then would start a new
+ * coredump, so require the queue to stay empty for a true monotonic window. */
 static int wait_coredump_task_idle(void) {
     enum { IDLE_MS = 100, MAX_MS = 2000 };
-    for (int idle = 0, total = 0; total < MAX_MS; ++total) {
+    const uint64_t idle_ns = (uint64_t)IDLE_MS * 1000000ULL;
+    const uint64_t max_ns = (uint64_t)MAX_MS * 1000000ULL;
+    const uint64_t start_ns = alias_1423_now_ns();
+    const int have_clock = start_ns != 0;
+    uint64_t idle_since_ns = 0;
+    int idle_active = 0;
+    int idle_ticks = 0;
+    for (int polls = 0; polls < MAX_MS; ++polls) {
         uint32_t pending = 0;
         if (kread32_checked(g_mp4sc + MP4_TASK_PENDING_OFF, &pending) != 0)
             return -1;
-        idle = (pending & 0xffffU) ? 0 : idle + 1;
-        if (idle == IDLE_MS)
+        const uint64_t now_ns = have_clock ? alias_1423_now_ns() : 0;
+        if (pending & 0xffffU) {
+            idle_active = 0;
+            idle_ticks = 0;
+        } else if (have_clock && now_ns >= start_ns) {
+            if (!idle_active) {
+                idle_active = 1;
+                idle_since_ns = now_ns;
+            } else if (now_ns >= idle_since_ns &&
+                       now_ns - idle_since_ns >= idle_ns) {
+                return 0;
+            }
+        } else if (++idle_ticks >= IDLE_MS) {
             return 0;
+        }
+        if (have_clock && now_ns >= start_ns && now_ns - start_ns >= max_ns)
+            return -1;
         usleep(1000);
     }
     return -1;
@@ -2267,7 +2300,7 @@ int a53_transport_msgbuf_read_window(uint32_t firmware, uint64_t address,
     };
     if (send_sdbgp_packet_ex(&packet, sizeof(packet), NULL, 0, 0, 0,
                              &buffer, NULL, 0, 0, 0, 0, 0,
-                             firmware >= 0x14000000U ? &polled : NULL) != 0 ||
+                             &polled) != 0 ||
         !buffer) {
         klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF safe-window read command failed\n");
         goto restore;
@@ -2677,7 +2710,7 @@ static int invoke_backtrace_on_core(
     const int sent = send_sdbgp_packet_ex(
         request, request_size, NULL, 0, core1, 0, &buffer,
         NULL, 0, write_backend && core1, 0, !write_backend, !core1,
-        (write_backend || !nonce || firmware < 0x14000000U) ? NULL : &polled);
+        (write_backend || !nonce) ? NULL : &polled);
     const int decoded = sent == 0 ?
         read_worker_deci_result(buffer, request_size, nonce, out) : -1;
     free(packet);
@@ -2754,13 +2787,6 @@ _Static_assert(KSTUFF_ALIAS_RACE_COPY_SIZE >= 0x2000ULL &&
                KSTUFF_ALIAS_RACE_COPY_SIZE <= 0x171140ULL,
                "alias-1423 race copy window size");
 
-static uint64_t alias_1423_now_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-        return 0;
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
-}
-
 static int alias_1423_mdsr_state(struct msgbuf_mdsr_state *state) {
     const uint64_t magic = 0xcbb3d18a1aa5daefULL;
     uint64_t dma_size = 0, oberon = 0, magic_600 = 0, magic_700 = 0;
@@ -2816,14 +2842,16 @@ int a53_transport_alias_dma_write_1423(uint32_t offset, const void *src,
  * worker_nonce and a result marker. One copyout reads the full 0x68-byte
  * reply envelope coherently on each poll. */
 static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
-                                 uint64_t worker_nonce) {
+                                 uint64_t worker_nonce, int race_reply) {
     enum { INVALID_WORKER_IDLE_MS = 500 };
+    const uint64_t start_ms = alias_1423_now_ms();
+    const int have_clock = start_ms != 0;
+    uint64_t bad_idle_since_ms = 0;
+    int bad_idle_active = 0;
     int bad_worker_idle = 0;
     /* The clock ends the wait. The rounds, each longer than 1 ms, are only
      * counted in case it cannot be read. */
-    const uint64_t end = alias_1423_now_ms() + A53_ALIAS_REPLY_LIMIT_MS;
-    for (uint32_t round = 0; round < A53_ALIAS_REPLY_LIMIT_MS &&
-                             alias_1423_now_ms() < end; ++round) {
+    for (uint32_t round = 0; round < A53_ALIAS_REPLY_LIMIT_MS; ++round) {
         uint8_t hdr[ALIAS_1423_EMPTY_REPLY_SIZE];
         uint32_t magic = 0, packet_size = 0, text_size = 0;
         if (kernel_copyout(reply, hdr, sizeof(hdr)) != 0)
@@ -2831,6 +2859,8 @@ static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
         memcpy(&magic, hdr, sizeof(magic));
         memcpy(&packet_size, hdr + 8, sizeof(packet_size));
         memcpy(&text_size, hdr + 0x60, sizeof(text_size));
+        const uint64_t now_ms = have_clock ? alias_1423_now_ms() : 0;
+        const int clock_ok = have_clock && now_ms >= start_ms;
         if (magic == DECI5S_MAGIC) {
             if (worker_nonce) {
                 struct fpkg_bootstrap_deci_result deci;
@@ -2843,17 +2873,33 @@ static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
                 if (kread32_checked(g_mp4sc + MP4_TASK_PENDING_OFF,
                                     &pending) == 0 &&
                     (pending & 0xffffU) == 0) {
-                    if (++bad_worker_idle >= INVALID_WORKER_IDLE_MS)
+                    if (clock_ok) {
+                        if (!bad_idle_active) {
+                            bad_idle_active = 1;
+                            bad_idle_since_ms = now_ms;
+                        } else if (now_ms >= bad_idle_since_ms &&
+                                   now_ms - bad_idle_since_ms >=
+                                       INVALID_WORKER_IDLE_MS) {
+                            return -1;
+                        }
+                    } else if (++bad_worker_idle >= INVALID_WORKER_IDLE_MS) {
                         return -1;
+                    }
                 } else {
+                    bad_idle_active = 0;
                     bad_worker_idle = 0;
                 }
+            } else if (race_reply) {
+                if (packet_size > ALIAS_1423_EMPTY_REPLY_SIZE)
+                    return 0;
             } else if (text_size >= min_text &&
                        packet_size == ALIAS_1423_EMPTY_REPLY_SIZE +
                                           round_up_8(text_size)) {
                 return 0;
             }
         }
+        if (clock_ok && now_ms - start_ms >= A53_ALIAS_REPLY_LIMIT_MS)
+            return A53_ALIAS_NO_REPLY;
         usleep(1000);
     }
     return A53_ALIAS_NO_REPLY;
@@ -2922,7 +2968,7 @@ static int a53_transport_alias_send_1423(const void *request,
         goto out;
     if (polled_text || worker_nonce) {
         result = alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF,
-                                       polled_text, worker_nonce);
+                                       polled_text, worker_nonce, 0);
         if (result != 0) {
             klog_printf("kstuff-ng: fpkg: [!] alias-1423 polled %s reply missing\n",
                         worker_nonce ? "worker" : "read");
@@ -2945,12 +2991,14 @@ static int a53_transport_alias_send_1423(const void *request,
             /* Keep overwriting the builder word until the reply header shows
              * that the A53 has consumed it. An early kqueue notification
              * does not prove that. */
+            enum { FALLBACK_MAX_WRITES = 2000000U };
             const uint64_t begin = alias_1423_now_ms();
+            const int have_clock = begin != 0;
             const uint64_t end = begin + spin_ms;
             uint64_t consumed_ms = 0;
             uint32_t writes = 0;
             int consumed = 0;
-            do {
+            for (;;) {
                 if (kernel_copyin(&spin_val, buffer + spin_off,
                                   sizeof(spin_val)) != 0)
                     break;
@@ -2962,12 +3010,22 @@ static int a53_transport_alias_send_1423(const void *request,
                                    sizeof(reply_hdr)) == 0 &&
                     reply_hdr[0] == DECI5S_MAGIC &&
                     reply_hdr[2] > ALIAS_1423_EMPTY_REPLY_SIZE) {
+                    const uint64_t now = have_clock ? alias_1423_now_ms() : 0;
                     consumed = 1;
                     reply_complete = 1;
-                    consumed_ms = alias_1423_now_ms() - begin;
+                    consumed_ms = (have_clock && now >= begin) ? (now - begin) : 0;
                     break;
                 }
-            } while (alias_1423_now_ms() < end);
+                const uint64_t now = have_clock ? alias_1423_now_ms() : 0;
+                if (have_clock && now >= begin) {
+                    if (now >= end) {
+                        consumed_ms = now - begin;
+                        break;
+                    }
+                } else if (writes >= FALLBACK_MAX_WRITES) {
+                    break;
+                }
+            }
             klog_printf("kstuff-ng: fpkg: alias-1423 race: builder word consumed=%d after %lu ms and %u writes, limit %u ms, copy=0x%x\n",
                         consumed, (unsigned long)consumed_ms, writes, spin_ms,
                         (unsigned)spin_copy_len);
@@ -2978,7 +3036,7 @@ static int a53_transport_alias_send_1423(const void *request,
          * layout, keep bit 0x10 clear and fall back to the original event. */
         if (use_polled) {
             result = reply_complete ? 0 :
-                alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF, 1U, 0);
+                alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF, 1U, 0, 1);
             if (result != 0) {
                 klog_printf("kstuff-ng: fpkg: [!] alias-1423 polled race reply missing\n");
                 goto out;
@@ -3123,7 +3181,7 @@ int a53_transport_alias_race_1423_ex(uint64_t target_va, uint32_t command_no,
     cmd2->common.command_no = command_no;
     result = a53_transport_alias_send_1423(
         request, sizeof(request), 0x4044U,
-        (uint32_t)(target_va - 0x78004040ULL), 8000U, last, 0, 0);
+        (uint32_t)(target_va - 0x78004040ULL), A53_ALIAS_RACE_LIMIT_MS, last, 0, 0);
     load_stamp("a53 alias race finished");
 restore:
     if (msgbuf_mdsr_restore(&state) != 0) {
