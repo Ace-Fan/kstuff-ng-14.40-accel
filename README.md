@@ -51,7 +51,7 @@ The welcome notification appears earlier in initialization. For FPKG use, wait f
 
 ### Recommended payload order
 
-The [v1.06 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.06) recommend this order for loading speed when using these payloads:
+The [v1.07 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.07) recommend this order for loading speed when using these payloads:
 
 ```text
 kstuff-ng  ->  shadowmountplus  ->  nanodns  ->  ftpsrv
@@ -122,15 +122,14 @@ and syscall-entry emulation. The crypto `#GP` hooks are still armed, via the
 ret-terminated CR0 chain. PS4 and PS5 FPKGs have been launched, closed and
 resumed from rest mode on a retail 14.00 console.
 
-## v1.06 highlights
+## v1.07 highlights
 
-The [v1.06 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.06) report:
+The [v1.07 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.07) report:
 
-- Support for 14.00 to 14.42 in a separate payload, `kstuff-14xx.elf`, covering PS4 and PS5 FPKGs, FSELFs and licensed games.
-- Waking from rest mode on 14.xx with a game or FPKG left open.
-- A fix for 14.xx console hangs when a game's unmount bypassed the usual key cleanup.
-- Trophy errors no longer stop games from launching on 14.xx, and expired licenses no longer block launches there, except on 14.20 and 14.22.
-- A fix for the PS5 PKG Installer patch address on 11.40 retail.
+- One unified `kstuff.elf` payload covering all supported firmwares from 1.00 through 14.42 automatically at runtime (no separate `kstuff-14xx.elf` needed).
+- Encrypted FPKG mounting and multi-PKG DLC automatic license repair on 14.00 to 14.42, plus expired license support on 14.20 and 14.22.
+- Major FPKG patch install speedups on 14.20 to 14.42, ASLR disabled (`0x400000`) on 14.00 to 14.42, and optional Syscall User Dispatch (SUD) kekcall `#8`.
+- Full shutdown/reboot and Rest Mode lifecycle hardening, multi-slot UELF P2 cleanup and `#GP` dispatch fixes, and FSELF / `.sprx` / 14.xx offset fixes.
 
 See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for earlier changes and downloads.
 
@@ -170,7 +169,7 @@ cd kstuff-ng
 make -j"$(nproc)"
 ```
 
-The output is **`kstuff.elf`** in the repository root, covering both 13.60 and below (TF) and 14.xx (no-TF) at runtime. To reproduce a specific published release, check out its tag (such as `v1.06`) and run `git submodule update --init --recursive` before `make`.
+The output is **`kstuff.elf`** in the repository root, covering both 13.60 and below (TF) and 14.xx (no-TF) at runtime. To reproduce a specific published release, check out its tag (such as `v1.07`) and run `git submodule update --init --recursive` before `make`.
 
 <details>
 <summary><strong>Build options and maintenance</strong></summary>
