@@ -84,6 +84,8 @@ FPKG_WRITE_IMAGES := $(FPKG_BUILD)/fpkg_bootstrap_worker.bin
 FPKG_WRITE_OBJ := $(FPKG_BUILD)/fpkg_write_embed.o
 FPKG_ALIAS_IMAGES := $(FPKG_BUILD)/fpkg_alias_worker.bin
 FPKG_ALIAS_OBJ := $(FPKG_BUILD)/fpkg_alias_embed.o
+FPKG_KEY_HOOK_IMAGE := $(FPKG_BUILD)/fpkg_key_hook.bin
+FPKG_KEY_HOOK_OBJ := $(FPKG_BUILD)/fpkg_key_hook_embed.o
 
 YASM   ?= yasm
 NASM   ?= nasm
@@ -110,8 +112,8 @@ LDLIBS := -lkernel \
 
 all: kstuff.elf
 
-kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) Makefile
-	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(LDLIBS) -Wl,-s
+kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(FPKG_KEY_HOOK_OBJ) Makefile
+	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(FPKG_KEY_HOOK_OBJ) $(BEARSSL_LIB) $(LDLIBS) -Wl,-s
 
 CORE_CFLAGS := $(CFLAGS) -O0 -fno-stack-protector -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
 # Keep the src/core rule before the generic %.o rule: GNU make 3.81 (macOS)
@@ -180,6 +182,16 @@ $(FPKG_BUILD)/fpkg_alias_worker.bin: src/fpkg/fpkg_alias_worker.S src/fpkg/fpkg_
 	$(FPKG_A53_OBJCOPY) -O binary --only-section=.text $(FPKG_BUILD)/fpkg_alias_worker.elf $@
 	@test $$(wc -c < $@) -eq 952
 
+$(FPKG_KEY_HOOK_OBJ): src/fpkg/fpkg_key_hook_embed.S $(FPKG_KEY_HOOK_IMAGE) $(BUILD_CONFIG) | $(FPKG_BUILD)
+	$(CC) $(CPPFLAGS) -DFPKG_KEY_HOOK_BIN='"$(FPKG_KEY_HOOK_IMAGE)"' -c $< -o $@
+
+# Linked at the address it is installed to: it branches to stock A53 code.
+$(FPKG_KEY_HOOK_IMAGE): src/fpkg/fpkg_key_hook.S src/fpkg/fpkg_key_hook.h include/fpkg-keytab.h | $(FPKG_BUILD)
+	$(FPKG_A53_CC) --target=aarch64-none-elf -Iinclude -Isrc/fpkg -x assembler-with-cpp -c $< -o $(FPKG_BUILD)/fpkg_key_hook.o
+	$(FPKG_A53_LD) --target=aarch64-none-elf -Wl,-e,fpkg_key_hook_start -Wl,-Ttext,0x04e5dd08 -nostdlib -o $(FPKG_BUILD)/fpkg_key_hook.elf $(FPKG_BUILD)/fpkg_key_hook.o
+	$(FPKG_A53_OBJCOPY) -O binary --only-section=.text $(FPKG_BUILD)/fpkg_key_hook.elf $@
+	@test $$(wc -c < $@) -eq 200
+
 # ---------------------------------------------------------------------------
 # Pinned crypto submodules
 # ---------------------------------------------------------------------------
@@ -202,11 +214,26 @@ modules:
 	test -f "$(BEARSSL_SENTINEL)" && test -f "$(ISAL_SENTINEL)"
 
 BEARSSL_LIB := $(BEARSSL)/build/libbearssl.a
-BEARSSL_CC  := $(HOSTCC) -nostdlib -nostdinc -isystem $(BSD_HDRS) -O3 -march=znver2 -g \
+kstuff.elf: $(BEARSSL_LIB)
+# macOS make 3.81 has no target-specific `private`: use an explicit rule so
+# -iquote $(MODULE) is not recorded in $(BUILD_CONFIG) and does not force rebuilds.
+src/fpkg/fpkg_license.o: src/fpkg/fpkg_license.c $(BUILD_CONFIG) | modules
+	$(CC) $(CPPFLAGS) -iquote $(MODULE) $(CFLAGS) -c -o $@ $<
+# $(CC), not $(HOSTCC): these objects are linked into the PS5 ELF, and host gcc
+# adds distro hardening flags (-fcf-protection et al) that do not belong there.
+BEARSSL_CC  := $(CC) -nostdlib -nostdinc -isystem $(BSD_HDRS) -O3 -march=znver2 -g \
                 -ffreestanding -fno-stack-protector -ffunction-sections -fdata-sections -fvisibility=hidden \
                 -include "$(abspath $(MODULE)/overrides.h)"
+BEARSSL_CC_STAMP := $(BEARSSL)/build/.bearssl-cc
 
-$(BEARSSL_LIB): $(MODULE)/overrides.h | modules
+# Rebuild the objects when the compiler or its flags change, not only on source edits.
+.PHONY: bearssl-cc-check
+# | modules so the stamp recipe cannot mkdir inside module/BearSSL before the submodule is cloned.
+$(BEARSSL_CC_STAMP): bearssl-cc-check | modules
+	@mkdir -p $(dir $@)
+	@printf '%s\n' '$(BEARSSL_CC)' | cmp -s - "$@" || printf '%s\n' '$(BEARSSL_CC)' > "$@"
+
+$(BEARSSL_LIB): $(MODULE)/overrides.h $(BEARSSL_CC_STAMP) | modules
 	@test -f $(BEARSSL)/src/ssl/ssl_engine.c || \
 	  { echo "module/BearSSL is not populated; run: make modules"; exit 1; }
 	@mkdir -p $(BEARSSL)/build/obj
@@ -214,7 +241,7 @@ $(BEARSSL_LIB): $(MODULE)/overrides.h | modules
 	  for f do \
 	    o="$(BEARSSL)/build/obj/$${f#$(BEARSSL)/src/}"; o="$${o%.c}.o"; \
 	    mkdir -p "$$(dirname "$$o")"; \
-	    if [ ! -f "$$o" ] || [ "$$f" -nt "$$o" ] || [ "$(MODULE)/overrides.h" -nt "$$o" ]; then \
+	    if [ ! -f "$$o" ] || [ "$$f" -nt "$$o" ] || [ "$(MODULE)/overrides.h" -nt "$$o" ] || [ "$(BEARSSL_CC_STAMP)" -nt "$$o" ]; then \
 	      $(BEARSSL_CC) -W -Wall -Os -fPIC -I"$(BEARSSL)/src" -I"$(BEARSSL)/inc" -c -o "$$o.tmp" "$$f" || { \
 	        rm -f "$$o.tmp"; printf "bearssl: failed to compile %s\n" "$$f" >&2; exit 1; \
 	      }; \
@@ -222,7 +249,7 @@ $(BEARSSL_LIB): $(MODULE)/overrides.h | modules
 	    fi; \
 	  done' sh {} +
 	@echo "  bearssl: $$(find "$(BEARSSL)/build/obj" -name '*.o' | wc -l) objects total"
-	@find "$(BEARSSL)/build/obj" -type f -name '*.o' -exec $(HOSTAR) crs "$@" {} +
+	@find "$(BEARSSL)/build/obj" -type f -name '*.o' -exec $(AR) crs "$@" {} +
 
 ISAL_OBJDIR := $(ISA_L)/bin/ps5-zen2-minimal
 ISAL_LIB    := $(ISA_L)/bin/isa-l_crypto.a
@@ -278,8 +305,8 @@ src/uelf/crt.o: src/uelf/crt.asm
 	$(YASM) src/uelf/crt.asm -f elf64 -o $@
 
 src/uelf/uelf: $(wildcard src/uelf/*.c) $(wildcard src/uelf/*.h) \
-               include/structs.h \
-               include/fpkg-control.h include/fpkg-resume.h \
+               include/structs.h include/kstuff_sud.h \
+               include/fpkg-control.h include/fpkg-keytab.h include/fpkg-resume.h include/sha3_256.h \
                include/fpkg-firmware-profile.h include/fpkg-firmware-policy.h \
                src/uelf/crt.o $(BEARSSL_LIB) $(ISAL_LIB) $(BUILD_CONFIG)
 	$(HOSTCC) -Wl,-Bsymbolic -Wl,-gc-sections -ffunction-sections -fdata-sections \
@@ -309,6 +336,7 @@ clean:
 	rm -rf $(FPKG_BUILD)
 	rm -rf $(ISAL_OBJDIR) $(ISAL_LIB)
 	rm -rf $(BEARSSL)/build/obj $(BEARSSL_LIB)
+	rm -f $(BEARSSL_CC_STAMP)
 
 .PHONY: all clean modules
 

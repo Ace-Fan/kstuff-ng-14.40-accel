@@ -45,13 +45,22 @@ void load_stamp(const char* phase)
 #endif
     static uint64_t first_ms, last_ms;
     struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    if(clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return;
     uint64_t ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
-    if(!first_ms)
-        first_ms = last_ms = ms;
+    uint64_t first = __atomic_load_n(&first_ms, __ATOMIC_RELAXED);
+    if(!first && __atomic_compare_exchange_n(&first_ms, &first, ms, 0,
+                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        first = ms;
+    uint64_t prev = __atomic_load_n(&last_ms, __ATOMIC_RELAXED);
+    while(ms > prev && !__atomic_compare_exchange_n(&last_ms, &prev, ms, 1,
+                                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+    {
+    }
+    uint64_t total = ms >= first ? ms - first : 0;
+    uint64_t delta = (prev && ms >= prev) ? ms - prev : 0;
     LOAD_LOG("kstuff-ng: LOAD t=%lums (+%lums) %s\n",
-             (unsigned long)(ms - first_ms), (unsigned long)(ms - last_ms), phase);
-    last_ms = ms;
+             (unsigned long)total, (unsigned long)delta, phase);
 }
 
 extern uint64_t kdata_base;
@@ -1030,7 +1039,7 @@ static int install_shellcore_fpkg_hook(
                                   syscall_target, 1)
     || replace_shellcore_blob_u64(prepared_blob, blob_size,
                                   SHELLCORE_FPKG_CLOSE_PLACEHOLDER,
-                                  helper_target[0], 2)
+                                  helper_target[0], 1)
     || replace_shellcore_blob_u64(prepared_blob, blob_size,
                                   SHELLCORE_FPKG_OPEN_PLACEHOLDER,
                                   helper_target[1], 1)
@@ -1838,11 +1847,12 @@ if (fwver < 0x1400) {
     copyin_chunks_or_die(comparison_table, comparison_table_data, 65536, 0x1000);
     LOAD_LOG("kstuff-ng: DIAG H5 comparison_table copyin ok\n"); diag_settle(120000);
     munmap(comparison_table_data, 65536);
-    uint64_t shared_area_kernel;
-    if(comparison_table - comparison_table_base > SHARED_AREA_SIZE)
-        shared_area_kernel = comparison_table - SHARED_AREA_SIZE;
-    else
-        shared_area_kernel = comparison_table + 65536;
+    _Static_assert(UELF_SHARED_AREA_OFFSET + SHARED_AREA_SIZE <= 0x200000,
+                   "shared_area must fit within the 2 MiB UELF PML1 window");
+    uint64_t shared_area_raw = (uint64_t)kmalloc(SHARED_AREA_SIZE + 4096);
+    if(!shared_area_raw)
+        die();
+    uint64_t shared_area_kernel = (shared_area_raw + 4095) & ~4095ull;
     kmemzero((void*)shared_area_kernel, SHARED_AREA_SIZE);
     kstuff_shared_area_kernel = shared_area_kernel;
     const size_t shadow_size = KSTUFF_FPKG_RESUME_MAX_CONTEXTS
@@ -2109,14 +2119,17 @@ if (fwver < 0x1400) {
         : (int)(sizeof(extra_syscalls_to_hook_for_shellcore_tf) / sizeof(extra_syscalls_to_hook_for_shellcore_tf[0]));
 
     int ps4_sv_table_size = ((int)kread8(offsets.sysentvec_ps4)) * sizeof(struct sysent);
-    int ps5_sv_table_size = ((int)kread8(offsets.sysentvec)) * sizeof(struct sysent);
+    int ps5_sv_count = (int)kread8(offsets.sysentvec);
+    int ps5_sv_table_size = ps5_sv_count * sizeof(struct sysent);
         
     // avoid writing to sysents directly, make copies and set those in the sysentvec
     // the uelf needs the og values anyway and this also saves us from needing a primitive to write to rodata
     char* ps4_sv_table = mmap(0, ps4_sv_table_size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
     char* ps5_sv_table = mmap(0, ps5_sv_table_size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
     char* shellcore_ps5_sv_table = mmap(0, ps5_sv_table_size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
-    if (ps4_sv_table == MAP_FAILED || ps5_sv_table == MAP_FAILED || shellcore_ps5_sv_table == MAP_FAILED)
+    char* sud_ps5_sv_table = mmap(0, ps5_sv_table_size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+    if (ps4_sv_table == MAP_FAILED || ps5_sv_table == MAP_FAILED
+        || shellcore_ps5_sv_table == MAP_FAILED || sud_ps5_sv_table == MAP_FAILED)
         die();
 
     if(copyout(ps4_sv_table, offsets.sysents_ps4, ps4_sv_table_size) != ps4_sv_table_size ||
@@ -2135,6 +2148,24 @@ if (fwver < 0x1400) {
         *((uint64_t*)(ps5_sv_table + sizeof(struct sysent) * syscall + __builtin_offsetof(struct sysent, sy_call))) = offsets.syscall_cfi_table_jmp_int3;
     }
 
+    // Dedicated sysent table used only by processes that opt into SUD.
+    // Inherit kstuff's PS5 hooks, and hook [0..0x1ff] where Windows NT syscall
+    // numbers overlap with FreeBSD/PS5 syscalls (entry 0 also catches >= sv_size
+    // such as win32u 0x1000+), leaving PS5-private syscalls >= 0x200 unhooked.
+    enum { SUD_SYSCALL_LIMIT = 0x200 };
+    memcpy(sud_ps5_sv_table, ps5_sv_table, ps5_sv_table_size);
+    for (int i = 0; i < ps5_sv_count && i < SUD_SYSCALL_LIMIT; i++)
+    {
+        uint64_t *sy_call = (uint64_t*)(sud_ps5_sv_table + sizeof(struct sysent) * i + __builtin_offsetof(struct sysent, sy_call));
+        uint32_t *sy_thrcnt = (uint32_t*)(sud_ps5_sv_table + sizeof(struct sysent) * i + __builtin_offsetof(struct sysent, sy_thrcnt));
+        if (*sy_call)
+        {
+            *sy_call = offsets.syscall_cfi_table_jmp_int3;
+            if ((*sy_thrcnt & SY_THR_ABSENT) != 0)
+                *sy_thrcnt = SY_THR_STATIC;
+        }
+    }
+
     memcpy(shellcore_ps5_sv_table, ps5_sv_table, ps5_sv_table_size);
     for (int i = 0; i < num_extra_syscalls_to_hook_for_shellcore; i++)
     {
@@ -2148,6 +2179,9 @@ if (fwver < 0x1400) {
     uint64_t fake_ps4_sv_table = (uint64_t)kmalloc(ps4_sv_table_size);
     uint64_t fake_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
     uint64_t fake_shellcore_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
+    uint64_t fake_sud_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
+    if (!fake_sud_ps5_sv_table)
+        die();
 
     // this locks up if copied in 1 go
     copyin_chunks_or_die(fake_ps4_sv_table, ps4_sv_table,
@@ -2156,10 +2190,13 @@ if (fwver < 0x1400) {
                          ps5_sv_table_size, 0x1000);
     copyin_chunks_or_die(fake_shellcore_ps5_sv_table, shellcore_ps5_sv_table,
                          ps5_sv_table_size, 0x1000);
+    copyin_chunks_or_die(fake_sud_ps5_sv_table, sud_ps5_sv_table,
+                         ps5_sv_table_size, 0x1000);
 
     munmap(ps4_sv_table, ps4_sv_table_size);
     munmap(ps5_sv_table, ps5_sv_table_size);
     munmap(shellcore_ps5_sv_table, ps5_sv_table_size);
+    munmap(sud_ps5_sv_table, ps5_sv_table_size);
 
     LOAD_LOG("kstuff-ng: DIAG H11 fake sysent tables in kernel; swapping sysentvec (hooks go live)\n"); diag_settle(120000);
     if(copyin(offsets.sysentvec_ps4 + sv_table, &fake_ps4_sv_table, 8) != 8 ||
@@ -2171,17 +2208,31 @@ if (fwver < 0x1400) {
     LOAD_LOG("kstuff-ng: DIAG H13 hooked getppid returned %d\n", hooked_ppid); diag_settle(120000);
 
     char* fake_shellcore_sysentvec = mmap(0, 0x500, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0); // not actual size
-    if (fake_shellcore_sysentvec == MAP_FAILED)
+    char* fake_sud_sysentvec = mmap(0, 0x500, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+    if (fake_shellcore_sysentvec == MAP_FAILED || fake_sud_sysentvec == MAP_FAILED)
         die();
 
     if(copyout(fake_shellcore_sysentvec, offsets.sysentvec, 0x500) != 0x500)
         die();
+    memcpy(fake_sud_sysentvec, fake_shellcore_sysentvec, 0x500);
     *((uint64_t*)(fake_shellcore_sysentvec + sv_table)) = fake_shellcore_ps5_sv_table;
+    *((uint64_t*)(fake_sud_sysentvec + sv_table)) = fake_sud_ps5_sv_table;
 
     uint64_t fake_sysentvec_for_shellcore = (uint64_t)kmalloc(0x500);
+    uint64_t fake_sysentvec_for_sud = (uint64_t)kmalloc(0x500);
+    if (!fake_sysentvec_for_sud)
+        die();
     if(copyin(fake_sysentvec_for_shellcore, fake_shellcore_sysentvec, 0x500) != 0x500)
         die();
+    if(copyin(fake_sysentvec_for_sud, fake_sud_sysentvec, 0x500) != 0x500)
+        die();
+
+    uint64_t sud_sv_slot = (uint64_t)&((struct shared_area_layout*)shared_area_kernel)->sud_sysentvec;
+    if (copyin(sud_sv_slot, &fake_sysentvec_for_sud,
+               sizeof(fake_sysentvec_for_sud)) != sizeof(fake_sysentvec_for_sud))
+        die();
     munmap(fake_shellcore_sysentvec, 0x500);
+    munmap(fake_sud_sysentvec, 0x500);
 
     int shellcore_pid = find_proc("SceShellCore");
     if (shellcore_pid <= 0)
@@ -2309,6 +2360,14 @@ if (fwver < 0x1400) {
                             (unsigned long)kread8(kms + 0xa0), (unsigned long)kread8(kms + 0xa8));
             else
                 klog_printf("kstuff-ng: DIAG FPKG P2 index lock not found; get/put index hooks off\n");
+            // The key table's globals are known for these retail kernels only; UELF checks their values before every use.
+            if(FPKG_KEYTAB_FIRMWARE_SUPPORTED(fwver) && get_kit_type() == KIT_RETAIL)
+            {
+                uint64_t keyed_kdata = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, fpkg_keyed.kdata);
+                uint64_t base = kdata_base;
+                if(copyin(keyed_kdata, &base, 8) != 8)
+                    klog_printf("kstuff-ng: DIAG FPKG P2 key table publish failed; encrypted FPKGs off\n");
+            }
         }
         {
             // "auth sm sx" brackets every authmgr SAMU call; same .data offset on 14.00 and 14.22, so prove name and class before UELF trusts it.
@@ -2487,7 +2546,7 @@ if (fwver < 0x1400) {
 #endif
     }
     r0gdb_restore_affinity();
-    notify("Welcome To Kstuff NG 1.06\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, Pharaoh2k, Mart, ArkSama and Fuuko",
+    notify("Welcome To Kstuff NG 1.07\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, Pharaoh2k, Mart, ArkSama and Fuuko",
            (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
     return 0;
 }

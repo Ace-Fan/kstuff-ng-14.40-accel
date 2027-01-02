@@ -32,7 +32,7 @@
 
 ## Accel fork: faster 14.xx FPKG load
 
-This branch (`v106-accel`) is upstream **EchoStretch/kstuff-ng `main`** (synced to `ec89c95`, which includes the 14.xx FPKG perf series — stock alias window reuse, polled race/worker replies, merged exec+dispatch PTE readback, dropped redundant test race, trimmed readback windows, configurable race copy size, alias-1423 race copy escalation `0x20000 → 0x60000 → 0x171140`, polled MSGBUF read reply validation with `min_text`, kevent only on firmware < 14.00, devkit dispatch read bypass with synthesized hook restore, kernel #GP forwarding to stock int13_handler, multi-slot P2 cleanup tracking, cross-CPU `uelf_rdtsc` guard and opt-in `KSTUFF_DIAG_STDOUT`/`KELF_LD` build fixes) plus a small accel layer. Note upstream still has the DLC license restore / encrypted FPKG series reverted (`c44d7a0`), so this branch does not include it. Where upstream already has an equivalent or newer optimization, upstream's version is used; the accel layer only keeps:
+This branch (`v106-accel`) is upstream **EchoStretch/kstuff-ng `main`** (synced to `3a638b9` / v1.07, which includes the 14.xx FPKG perf series — stock alias window reuse, polled race/worker replies, merged exec+dispatch PTE readback, dropped redundant test race, trimmed readback windows, configurable race copy size, alias-1423 race copy escalation `0x20000 → 0x60000 → 0x171140`, polled MSGBUF read reply validation with `min_text`, kevent only on firmware < 14.00, devkit dispatch read bypass with synthesized hook restore, kernel #GP forwarding to stock int13_handler, multi-slot P2 cleanup tracking, cross-CPU `uelf_rdtsc` guard and opt-in `KSTUFF_DIAG_STDOUT`/`KELF_LD` build fixes — plus re-enabled validated MSGBUF polled completion and alias timing/race fallback hardening (#181), DLC license restore + encrypted FPKG mount with keyed table hardening and alias-1423 diagnostics (#175/#186), Syscall User Dispatch kekcall #8 (#9), P2 #GP dispatch priority by poison class (#184), shutdown/power-gate hardening (#182) and app.db patch overlap (#183)) plus a small accel layer. Where upstream already has an equivalent or newer optimization, upstream's version is used; the accel layer only keeps:
 
 1. **Turbo build** (`KSTUFF_SKIP_RACE_VERIFY=1`, default `0`): skips the post-race merged PTE readback and gate readback. The worker's own record readback, dispatch-window restore readback and the nonce/marker/status/index/verified/publications reply checks stay enforced.
 2. **Timing log** (diagnostic only): P3 file/klog writers start at `main()` entry (`KSTUFF_P3_FILE_LOG=1` for the file side) and the install path emits `DIAG ALIAS phase=...`, `DIAG RACE spin_off=... copy=... consumed=... consumed_ms=...` and `DIAG INSTALL result=... total_ms=...` into `/data/kstuff_p3.log`.
@@ -53,7 +53,7 @@ make -j8 KSTUFF_P3_FILE_LOG=1 KSTUFF_SKIP_RACE_VERIFY=0 \
 # add KSTUFF_ALIAS_RACE_COPY_SIZE=0x2000
 ```
 
-Hardware status: the last tested build is the `sync2` (`8f87ebe`) stable build, run on a retail PS5 (14.40) on 2026-12-30: autoload 8/8 completed, `kstuff.elf` resident, ftpsrv/web-file up, alive ≥60 s after install, slot meta checksum matched; `DIAG INSTALL result=0 total_ms=8004` (copy=0x171140, 3 alias races ≈1.88 s each). The `sync3` (`ec89c95`) stable/turbo builds compile cleanly (no host `__memcpy_chk` import) but have **not** been run on hardware yet; turbo and rest-mode wake were not re-tested for `sync2`/`sync3` either. Older releases remain at their tags (`v1.06-accel-sync2`, `v1.06-accel-sync`, `v1.06-accel`).
+Hardware status: the last tested build is the `sync2` (`8f87ebe`) stable build, run on a retail PS5 (14.40) on 2026-12-30: autoload 8/8 completed, `kstuff.elf` resident, ftpsrv/web-file up, alive ≥60 s after install, slot meta checksum matched; `DIAG INSTALL result=0 total_ms=8004` (copy=0x171140, 3 alias races ≈1.88 s each). The `sync3` (`ec89c95`) and `1.07` (`3a638b9`) stable/turbo builds compile cleanly (no host `__memcpy_chk` import; 1.07 keeps the accel DIAG markers and adds upstream's DLC license repair / encrypted FPKG / SUD code) but have **not** been run on hardware yet; turbo and rest-mode wake were not re-tested for `sync2`/`sync3`/`1.07` either. Older releases remain at their tags (`v1.06-accel-sync2`, `v1.06-accel-sync`, `v1.06-accel`).
 
 > [!WARNING]
 > Turbo skips the post-race readback, so a race that did not land (or landed partially) is detected only afterwards via the worker response. That normally fails cleanly (`worker invocation failed` / `worker result invalid` → reboot required), but a dirty A53 page-table entry from a partial write can hang the current session until a power cycle. Page-table writes are RAM state rebuilt on boot, so a reboot always recovers.
@@ -86,7 +86,7 @@ The welcome notification appears earlier in initialization. For FPKG use, wait f
 
 ### Recommended payload order
 
-The [v1.06 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.06) recommend this order for loading speed when using these payloads:
+The [v1.07 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.07) recommend this order for loading speed when using these payloads:
 
 ```text
 kstuff-ng  ->  shadowmountplus  ->  nanodns  ->  ftpsrv
@@ -117,6 +117,7 @@ The **unified build declares firmware support from 1.00 to 14.42** in a single `
 | **Console types** | Retail, DevKit, and TestKit paths are present. |
 | **Retail 1.05, 1.10, 1.11, 1.13** | The current source disables the FPKG/resume manager on these versions because their retail ShellCore hook sites are absent. Core firmware recognition alone does not imply FPKG availability. |
 | **14.xx** | 14.00, 14.10, 14.20, 14.22, 14.23, 14.40 and 14.42. Selected automatically at runtime by the single unified `kstuff.elf` payload. 14.00 and 14.10 have had the most testing. |
+| **Encrypted PS5 FPKGs** | Retail 14.00 to 14.42, for packages built with the default all-zero passcode. Only 14.00 has been tested on a console. Other packages and firmware versions are unaffected. |
 
 <details>
 <summary><strong>Developer note: 14.xx FPKG tables</strong></summary>
@@ -156,15 +157,14 @@ and syscall-entry emulation. The crypto `#GP` hooks are still armed, via the
 ret-terminated CR0 chain. PS4 and PS5 FPKGs have been launched, closed and
 resumed from rest mode on a retail 14.00 console.
 
-## v1.06 highlights
+## v1.07 highlights
 
-The [v1.06 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.06) report:
+The [v1.07 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.07) report:
 
-- Support for 14.00 to 14.42 in a separate payload, `kstuff-14xx.elf`, covering PS4 and PS5 FPKGs, FSELFs and licensed games.
-- Waking from rest mode on 14.xx with a game or FPKG left open.
-- A fix for 14.xx console hangs when a game's unmount bypassed the usual key cleanup.
-- Trophy errors no longer stop games from launching on 14.xx, and expired licenses no longer block launches there, except on 14.20 and 14.22.
-- A fix for the PS5 PKG Installer patch address on 11.40 retail.
+- One unified `kstuff.elf` payload covering all supported firmwares from 1.00 through 14.42 automatically at runtime (no separate `kstuff-14xx.elf` needed).
+- Encrypted FPKG mounting and multi-PKG DLC automatic license repair on 14.00 to 14.42, plus expired license support on 14.20 and 14.22.
+- Major FPKG patch install speedups on 14.20 to 14.42, ASLR disabled (`0x400000`) on 14.00 to 14.42, and optional Syscall User Dispatch (SUD) kekcall `#8`.
+- Full shutdown/reboot and Rest Mode lifecycle hardening, multi-slot UELF P2 cleanup and `#GP` dispatch fixes, and FSELF / `.sprx` / 14.xx offset fixes.
 
 See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for earlier changes and downloads.
 
@@ -204,7 +204,7 @@ cd kstuff-ng
 make -j"$(nproc)"
 ```
 
-The output is **`kstuff.elf`** in the repository root, covering both 13.60 and below (TF) and 14.xx (no-TF) at runtime. To reproduce a specific published release, check out its tag (such as `v1.06`) and run `git submodule update --init --recursive` before `make`.
+The output is **`kstuff.elf`** in the repository root, covering both 13.60 and below (TF) and 14.xx (no-TF) at runtime. To reproduce a specific published release, check out its tag (such as `v1.07`) and run `git submodule update --init --recursive` before `make`.
 
 <details>
 <summary><strong>Build options and maintenance</strong></summary>
@@ -242,6 +242,7 @@ The NG build uses the root Makefile. The older kstuff-lite build script and debu
 | **`ps5-kstuff is already loaded`** | The payload detected an existing kstuff instance and refused to initialize again. Check whether your startup workflow already loads it. |
 | **`your firmware is not supported`** | Check the release range and exact firmware/console combination. The message can identify the core or ShellCore stage. |
 | **`FPKG patch installation failed. FPKG is disabled.`** | FPKG readiness was not established. Save the accompanying `kstuff-ng: fpkg:` logs and report the installation stage and result. |
+| **DLC stays locked** | An FPKG installed without kstuff loaded is missing its license. On firmware with FPKG support, kstuff adds missing licenses each time it loads. If it is already running, restart the console and load it again. If the DLC is still locked, attach the `kstuff-ng: license:` logs. |
 | **`app.db patch failed`** | Capture the SQLite error text along with the payload version and the preceding initialization logs. |
 | **Problems after rest mode** | Include whether the failure occurred during suspend, resume, or the next app launch, and attach the `kstuff-ng: fpkg-resume:` logs if available. |
 
