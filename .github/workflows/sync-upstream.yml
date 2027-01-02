@@ -1,0 +1,351 @@
+name: Sync upstream
+
+# Periodically merges the upstream branches into the three accel branches:
+#   main       <- Fenix46/kstuff-ng-14.xx     (ElKerninoStuff)
+#   v106-accel <- EchoStretch/kstuff-ng       (kstuff-ng)
+#   p2k-accel  <- Pharaoh2k/kstuff-ng-p2k     (kstuff-ng-p2k)
+#
+# - Clean merge : pushed to the branch and the branch's build.yml is run to verify it compiles.
+#                 A failed verification build opens an issue.
+# - Conflicts   : nothing is pushed; an issue listing conflicting files and new upstream commits
+#                 is opened (deduplicated per branch + upstream commit).
+#
+# Note: scheduled workflows only run from the default branch.
+
+on:
+  schedule:
+    # Every 6 hours at :17 UTC (00:17, 06:17, 12:17, 18:17 Beijing time).
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Only sync this branch (main, v106-accel, p2k-accel). Empty = all three.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: sync ${{ matrix.branch }} <- ${{ matrix.upstream }}
+    if: github.event_name != 'workflow_dispatch' || inputs.branch == '' || inputs.branch == matrix.branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - branch: main
+            upstream: Fenix46/kstuff-ng-14.xx
+            upstream_ref: main
+          - branch: v106-accel
+            upstream: EchoStretch/kstuff-ng
+            upstream_ref: main
+          - branch: p2k-accel
+            upstream: Pharaoh2k/kstuff-ng-p2k
+            upstream_ref: main
+    steps:
+      - name: Check out ${{ matrix.branch }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.branch }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch upstream
+        id: fetch
+        env:
+          UPSTREAM_REPO: ${{ matrix.upstream }}
+          UPSTREAM_REF: ${{ matrix.upstream_ref }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+
+          ok=0
+          for attempt in 1 2 3 4; do
+            if git fetch --no-tags upstream "${UPSTREAM_REF}"; then ok=1; break; fi
+            echo "fetch failed (attempt ${attempt}), retrying..."
+            sleep 5
+          done
+          if [ "$ok" != 1 ]; then
+            echo "::error::failed to fetch https://github.com/${UPSTREAM_REPO}.git ${UPSTREAM_REF}"
+            exit 1
+          fi
+
+          upstream_sha=$(git rev-parse "upstream/${UPSTREAM_REF}")
+          echo "upstream_sha=${upstream_sha}" >> "$GITHUB_OUTPUT"
+          echo "upstream_short=${upstream_sha:0:7}" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "upstream/${UPSTREAM_REF}" HEAD; then
+            echo "up_to_date=1" >> "$GITHUB_OUTPUT"
+            echo "${UPSTREAM_REPO} ${UPSTREAM_REF} (${upstream_sha:0:7}) is already contained in HEAD; nothing to do."
+            {
+              echo "### \`${{ matrix.branch }}\` already up to date with \`${UPSTREAM_REPO}\` (${upstream_sha:0:7})"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "up_to_date=0" >> "$GITHUB_OUTPUT"
+            count=$(git rev-list --count "HEAD..upstream/${UPSTREAM_REF}")
+            echo "new_commits=${count}" >> "$GITHUB_OUTPUT"
+            echo "${count} new upstream commit(s):"
+
+            git log --format='- `%h` %s' "HEAD..upstream/${UPSTREAM_REF}" > "$RUNNER_TEMP/new-commits.txt"
+            head -n 60 "$RUNNER_TEMP/new-commits.txt"
+            git diff --stat "HEAD...upstream/${UPSTREAM_REF}" > "$RUNNER_TEMP/upstream-diffstat.txt"
+
+            {
+              echo "### New upstream commits: \`${UPSTREAM_REPO}\` \`${UPSTREAM_REF}\` \`${upstream_sha:0:7}\` (${count})"
+              echo
+              head -n 60 "$RUNNER_TEMP/new-commits.txt"
+              echo
+              echo "<details><summary>Diffstat</summary>"
+              echo
+              echo '```'
+              head -n 80 "$RUNNER_TEMP/upstream-diffstat.txt"
+              echo '```'
+              echo
+              echo "</details>"
+            } > "$RUNNER_TEMP/upstream-changes.md"
+          fi
+
+      - name: Attempt automatic merge
+        id: merge
+        if: steps.fetch.outputs.up_to_date == '0'
+        env:
+          UPSTREAM_REPO: ${{ matrix.upstream }}
+          UPSTREAM_REF: ${{ matrix.upstream_ref }}
+          UPSTREAM_SHORT: ${{ steps.fetch.outputs.upstream_short }}
+        run: |
+          set +e
+          git merge --no-ff --no-edit \
+            -m "sync: merge ${UPSTREAM_REPO} ${UPSTREAM_REF} ${UPSTREAM_SHORT}" \
+            "upstream/${UPSTREAM_REF}" > "$RUNNER_TEMP/merge.log" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/merge.log"
+
+          if [ "$rc" -eq 0 ]; then
+            echo "merged=1" >> "$GITHUB_OUTPUT"
+            echo "merge_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          else
+            echo "merged=0" >> "$GITHUB_OUTPUT"
+            git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt" || true
+            git merge --abort || true
+            echo "Merge conflicts in:"
+            cat "$RUNNER_TEMP/conflicts.txt"
+          fi
+
+      - name: Push merged branch
+        id: push
+        if: steps.merge.outputs.merged == '1'
+        env:
+          BRANCH: ${{ matrix.branch }}
+        run: |
+          pushed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "pushed_at=${pushed_at}" >> "$GITHUB_OUTPUT"
+
+          ok=0
+          for attempt in 1 2 3 4; do
+            if git push origin "HEAD:${BRANCH}"; then ok=1; break; fi
+            echo "push failed (attempt ${attempt}), retrying..."
+            sleep 5
+          done
+          if [ "$ok" != 1 ]; then
+            echo "::error::failed to push merge to ${BRANCH}"
+            exit 1
+          fi
+
+      - name: Trigger build verification
+        if: steps.merge.outputs.merged == '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ matrix.branch }}
+        run: |
+          # main's build.yml triggers on push; the other branches have no push trigger
+          # for their branch name, so dispatch it explicitly.
+          if [ "$BRANCH" != "main" ]; then
+            ok=0
+            for attempt in 1 2 3 4; do
+              if gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"; then ok=1; break; fi
+              echo "dispatch failed (attempt ${attempt}), retrying..."
+              sleep 5
+            done
+            if [ "$ok" != 1 ]; then
+              echo "::warning::could not dispatch build.yml on ${BRANCH}; skipping verification"
+            fi
+          fi
+
+      - name: Wait for verification build
+        id: build
+        if: steps.merge.outputs.merged == '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ matrix.branch }}
+          SINCE: ${{ steps.push.outputs.pushed_at }}
+        run: |
+          run_id=""
+          for i in $(seq 1 30); do
+            json=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build.yml --branch "$BRANCH" \
+              --limit 15 --json databaseId,createdAt 2>/dev/null || echo '[]')
+            run_id=$(printf '%s' "$json" | jq -r --arg since "$SINCE" \
+              '[.[] | select(.createdAt >= $since)] | sort_by(.createdAt) | last | .databaseId // empty')
+            if [ -n "$run_id" ]; then break; fi
+            sleep 10
+          done
+
+          if [ -z "$run_id" ]; then
+            echo "build_ok=" >> "$GITHUB_OUTPUT"
+            echo "::warning::no build run appeared for ${BRANCH} within 5 minutes"
+            exit 0
+          fi
+
+          echo "build_run_id=${run_id}" >> "$GITHUB_OUTPUT"
+          echo "Watching build run ${run_id}: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
+          set +e
+          gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --interval 30 --exit-status
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "build_ok=1" >> "$GITHUB_OUTPUT"
+            echo "Verification build succeeded."
+          else
+            echo "build_ok=0" >> "$GITHUB_OUTPUT"
+            echo "Verification build failed."
+          fi
+
+      - name: Report merged result
+        if: steps.merge.outputs.merged == '1'
+        env:
+          BRANCH: ${{ matrix.branch }}
+          UPSTREAM_REPO: ${{ matrix.upstream }}
+          UPSTREAM_SHORT: ${{ steps.fetch.outputs.upstream_short }}
+          MERGE_SHA: ${{ steps.merge.outputs.merge_sha }}
+          BUILD_OK: ${{ steps.build.outputs.build_ok }}
+          BUILD_RUN_ID: ${{ steps.build.outputs.build_run_id }}
+        run: |
+          {
+            echo
+            echo "### Merged \`${UPSTREAM_REPO}\` ${UPSTREAM_SHORT} into \`${BRANCH}\`"
+            echo
+            echo "- Merge commit: \`${MERGE_SHA}\`"
+            if [ "$BUILD_OK" = "1" ]; then
+              echo "- Verification build: ✅ passed (https://github.com/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN_ID})"
+            elif [ "$BUILD_OK" = "0" ]; then
+              echo "- Verification build: ❌ failed (https://github.com/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN_ID})"
+            else
+              echo "- Verification build: ⚠️ not observed"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open issue when merged build failed
+        if: steps.merge.outputs.merged == '1' && steps.build.outputs.build_ok == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ matrix.branch }}
+          UPSTREAM_REPO: ${{ matrix.upstream }}
+          UPSTREAM_REF: ${{ matrix.upstream_ref }}
+          UPSTREAM_SHORT: ${{ steps.fetch.outputs.upstream_short }}
+          MERGE_SHA: ${{ steps.merge.outputs.merge_sha }}
+          BUILD_RUN_ID: ${{ steps.build.outputs.build_run_id }}
+        run: |
+          gh label create upstream-sync --repo "$GITHUB_REPOSITORY" \
+            --color 1d76db --description "Automatic upstream sync notifications" --force >/dev/null 2>&1 || true
+
+          title="[upstream-sync] ${BRANCH}: build failed after merging ${UPSTREAM_REPO} ${UPSTREAM_SHORT}"
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label upstream-sync \
+            --limit 100 --json title --jq \
+            ".[] | select(.title | contains(\"${BRANCH}\") and contains(\"${UPSTREAM_SHORT}\")) | .title" \
+            2>/dev/null | head -n 1 || true)
+
+          if [ -n "$existing" ]; then
+            echo "Issue already open: ${existing}"
+            exit 0
+          fi
+
+          {
+            echo "Automatic sync merged **${UPSTREAM_REPO}** \`${UPSTREAM_REF}\` (\`${UPSTREAM_SHORT}\`) into **${BRANCH}**,"
+            echo "pushed the merge commit, but the verification build failed."
+            echo
+            echo "- Failed build: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN_ID}"
+            echo "- Merge commit: \`${MERGE_SHA}\`"
+            echo "- Upstream commit: \`${UPSTREAM_SHORT}\`"
+            echo
+            echo "Fix the build and push a follow-up commit, or revert the merge commit:"
+            echo
+            echo '```sh'
+            echo "git fetch origin ${BRANCH} && git checkout ${BRANCH}"
+            echo "git revert -m 1 ${MERGE_SHA}   # or fix and commit"
+            echo '```'
+            echo
+            cat "$RUNNER_TEMP/upstream-changes.md"
+          } > "$RUNNER_TEMP/issue.md"
+
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" \
+            --body-file "$RUNNER_TEMP/issue.md" --label upstream-sync \
+            --assignee "$GITHUB_REPOSITORY_OWNER"
+
+      - name: Open issue when merge conflicts
+        if: steps.fetch.outputs.up_to_date == '0' && steps.merge.outputs.merged == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ matrix.branch }}
+          UPSTREAM_REPO: ${{ matrix.upstream }}
+          UPSTREAM_REF: ${{ matrix.upstream_ref }}
+          UPSTREAM_SHORT: ${{ steps.fetch.outputs.upstream_short }}
+          NEW_COMMITS: ${{ steps.fetch.outputs.new_commits }}
+        run: |
+          gh label create upstream-sync --repo "$GITHUB_REPOSITORY" \
+            --color 1d76db --description "Automatic upstream sync notifications" --force >/dev/null 2>&1 || true
+
+          title="[upstream-sync] ${BRANCH}: manual merge needed for ${UPSTREAM_REPO} ${UPSTREAM_SHORT}"
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label upstream-sync \
+            --limit 100 --json title --jq \
+            ".[] | select(.title | contains(\"${BRANCH}\") and contains(\"${UPSTREAM_SHORT}\")) | .title" \
+            2>/dev/null | head -n 1 || true)
+
+          {
+            echo
+            echo "### \`${BRANCH}\`: manual merge needed (${NEW_COMMITS} new upstream commits)"
+            echo
+            echo "Conflicting files:"
+            echo
+            sed 's/^/- `/' "$RUNNER_TEMP/conflicts.txt" | sed 's/$/`/' >> "$GITHUB_STEP_SUMMARY"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -n "$existing" ]; then
+            echo "Issue already open: ${existing}"
+            exit 0
+          fi
+
+          {
+            echo "The scheduled sync could not merge **${UPSTREAM_REPO}** \`${UPSTREAM_REF}\` (\`${UPSTREAM_SHORT}\`) into **${BRANCH}** automatically."
+            echo "Nothing was pushed; the branch is unchanged."
+            echo
+            echo "Conflicting files:"
+            echo
+            while IFS= read -r f; do
+              [ -n "$f" ] && echo "- \`${f}\`"
+            done < "$RUNNER_TEMP/conflicts.txt"
+            echo
+            echo "Resolve locally:"
+            echo
+            echo '```sh'
+            echo "git fetch origin https://github.com/${UPSTREAM_REPO}.git ${UPSTREAM_REF}"
+            echo "git checkout ${BRANCH} && git merge --no-ff FETCH_HEAD"
+            echo "# resolve conflicts, commit, then:"
+            echo "git push origin ${BRANCH}"
+            echo '```'
+            echo
+            cat "$RUNNER_TEMP/upstream-changes.md"
+          } > "$RUNNER_TEMP/issue.md"
+
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" \
+            --body-file "$RUNNER_TEMP/issue.md" --label upstream-sync \
+            --assignee "$GITHUB_REPOSITORY_OWNER"
