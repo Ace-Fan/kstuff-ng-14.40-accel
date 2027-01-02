@@ -17,11 +17,6 @@ on:
     # Every 6 hours at :17 UTC (00:17, 06:17, 12:17, 18:17 Beijing time).
     - cron: '17 */6 * * *'
   workflow_dispatch:
-    inputs:
-      branch:
-        description: 'Only sync this branch (main, v106-accel, p2k-accel). Empty = all three.'
-        required: false
-        default: ''
 
 permissions:
   contents: write
@@ -35,7 +30,6 @@ concurrency:
 jobs:
   sync:
     name: sync ${{ matrix.branch }} <- ${{ matrix.upstream }}
-    if: github.event_name != 'workflow_dispatch' || inputs.branch == '' || inputs.branch == matrix.branch
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
